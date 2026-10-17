@@ -320,10 +320,11 @@ describe("createBackgroundListener UPLOAD_FILE（issue #24；#38 文件批）", 
     await flush();
     expect(extract).not.toHaveBeenCalled();
     expect(repository.countNew).not.toHaveBeenCalled();
-    // Now the test mock does real substitution, so we can assert on the actual error message content
+    // 架构审查 C：类型化错误码 + detail（首个非法文件名），文案由 popup 侧渲染
     expect(sendResponse.mock.calls[0]?.[0]).toEqual({
       ok: false,
-      error: expect.stringContaining("photo.png"),
+      error: "upload-bad-suffix",
+      detail: "photo.png",
     });
     expect(errorLogger.log).toHaveBeenCalledTimes(1);
     const event = errorLogger.log.mock.calls[0]?.[0] as { stage: string };
@@ -361,7 +362,8 @@ describe("createBackgroundListener UPLOAD_FILE（issue #24；#38 文件批）", 
     expect(repository.countNew).not.toHaveBeenCalled();
     expect(sendResponse.mock.calls[0]?.[0]).toEqual({
       ok: false,
-      error: expect.stringContaining("sketch.exe"),
+      error: "upload-bad-suffix",
+      detail: "sketch.exe",
     });
     const event = errorLogger.log.mock.calls[0]?.[0] as { stage: string };
     expect(event.stage).toBe("upload");

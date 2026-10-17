@@ -6,8 +6,9 @@
  * 零网络请求）。点「确认推送」→ SW 把待确认批次合并入词库并触发一轮推送
  * 全部待推；点「取消」或关闭弹窗 → 什么都不发生（批次只在内存，不持久化）。
  * 确认即推送是唯一路径，无自动推送开关（issue #22）。
- * 打开 popup 时的 checkLogin 若发现已登录，会触发一轮存量待推重推——
- * 那是允许的恢复路径，不与「唯一路径」冲突（见 docs/spec.md 扩展行为）。
+ * 打开 popup 时的登录检查成功后，popup 显式发 TRIGGER_PUSH 触发一轮存量待推
+ * 恢复——那是允许的恢复路径，不与「唯一路径」冲突（CHECK_LOGIN 本身是纯查询，
+ * 副作用已在 SW 侧拔除，见 docs/spec.md 扩展行为）。
  *
  * chrome.* 调用收在边界模块里：
  * - active-tab.ts：popup → content（COLLECT_WORDS / 应答）+ 新标签页打开
@@ -46,7 +47,10 @@ import { CORE_VERSION } from "@word-radar/core/version";
 import { chromeTabsGateway, openBbdcHome, requestCollection } from "./lib/active-tab.js";
 import { createConfirmCard, type ConfirmCardSnapshot } from "./lib/confirm-card.js";
 import { isRevealOpen, setRevealOpen } from "./lib/reveal.js";
-import { chromeSwChannel, type BatchOutcome } from "./lib/sw-channel.js";
+import {
+  chromeSwChannel,
+  type BatchOutcome,
+} from "./lib/sw-channel.js";
 import { browserCsvFileGateway } from "./lib/csv-file.js";
 import { exportFileName } from "./lib/export-file-name.js";
 import { formatErrorLog, readErrorLog } from "./lib/error-log.js";
@@ -60,7 +64,13 @@ import {
   collectFilesFromHandles,
   filterUploadFiles,
 } from "./lib/drop-files.js";
-import { UPLOAD_LIMITS } from "./lib/messages.js";
+import { UPLOAD_LIMITS, formatSuffixList } from "./lib/messages.js";
+import type {
+  ConfirmError,
+  ExportCsvError,
+  ImportCsvError,
+  UploadError,
+} from "./lib/messages.js";
 import { isStatusLineVisible, retryButtonState } from "./lib/status-visibility.js";
 import {
   formatUploadBytes,
@@ -70,7 +80,7 @@ import {
 import { createUploadCoordinator } from "./lib/upload-coordinator.js";
 import { consumeOpenReason, chromeOpenReasonSession } from "./lib/open-reason.js";
 import type { PushStatus } from "./lib/messages.js";
-import { applyStaticI18n, t, t1, t3, t4 } from "./lib/i18n.js";
+import { applyStaticI18n, t, t1, t2, t3, t4 } from "./lib/i18n.js";
 
 const BBDC_HOME_URL = "https://bbdc.cn/";
 
@@ -342,6 +352,50 @@ async function requestRetryPush(): Promise<void> {
   }
 }
 
+// ── 错误码类型化渲染（架构审查 C）──────────────────────────────────────
+// SW 应答失败分支的错误码查表出完整本地化文案，原始码不再漏到界面；
+// 自由文本插值只留给带 detail 的真错误（CSV 行号 / 非法后缀文件名）。
+// Record 键 = 错误码全量：新增码漏配文案即编译错误（与 messages.ts 的码
+// 清单、locale 单测三处互锁）。
+
+const CONFIRM_ERROR_TEXTS: Record<ConfirmError, string> = {
+  "no-pending-batch": t("errorNoPendingBatch"),
+  "confirm-failed": t("errorConfirmFailed"),
+  "confirm-unavailable": t("errorConfirmUnavailable"),
+};
+
+const EXPORT_ERROR_TEXTS: Record<ExportCsvError, string> = {
+  "export-failed": t("errorExportFailed"),
+  "export-unavailable": t("errorExportUnavailable"),
+};
+
+const IMPORT_ERROR_TEXTS: Record<ImportCsvError, string> = {
+  "import-failed": t("errorImportFailed"),
+  "import-unavailable": t("errorImportUnavailable"),
+};
+
+const UPLOAD_ERROR_TEXTS: Record<Exclude<UploadError, "upload-bad-suffix">, string> = {
+  "upload-failed": t("errorUploadFailed"),
+  "empty-upload-batch": t("errorEmptyUploadBatch"),
+  "empty-upload-text": t("errorEmptyUploadText"),
+  "upload-unavailable": t("errorUploadUnavailable"),
+};
+
+/** 导入 outcome 的失败文案：带 detail 的解析失败（文件名 + 行号）走既有插值。 */
+function importErrorText(failure: { error: string; detail?: string }): string {
+  if (failure.detail !== undefined) return t1("importFailed", failure.detail);
+  return IMPORT_ERROR_TEXTS[failure.error as ImportCsvError] ?? t("errorImportUnavailable");
+}
+
+/** 上传 outcome 的失败文案：唯一带 detail 的码是非法后缀（文件名插进既有文案，后缀清单与 SW 同源）。 */
+function uploadErrorText(failure: { error: string; detail?: string }): string {
+  if (failure.error === "upload-bad-suffix") {
+    return t2("errorOnlyTextFiles", failure.detail ?? "", formatSuffixList());
+  }
+  return UPLOAD_ERROR_TEXTS[failure.error as Exclude<UploadError, "upload-bad-suffix">]
+    ?? t("errorUploadUnavailable");
+}
+
 function renderSyncStatus(text: string): void {
   renderStatusLine(syncStatusEl, text);
 }
@@ -366,7 +420,7 @@ async function exportCsv(): Promise<void> {
       browserCsvFileGateway.download(csvExportFileName(), outcome.csv);
       renderSyncStatus(t("exportCsvSuccess"));
     } else {
-      renderStatusLine(syncStatusEl, t1("exportFailed", outcome.error), "error");
+      renderStatusLine(syncStatusEl, EXPORT_ERROR_TEXTS[outcome.error], "error");
     }
   } finally {
     if (exportCsvButton) exportCsvButton.disabled = false;
@@ -411,8 +465,8 @@ async function importCsvFromFile(): Promise<void> {
     // 批次已驻留 SW 内存：展示确认页（措辞用「导入」，计数语义与采集一致；
     // 收拢在 renderBatchOutcome）
     renderBatchOutcome(outcome, "sourceImport", {
-      errorLine: (error) =>
-        renderStatusLine(syncStatusEl, t1("importFailed", error), "error"),
+      errorLine: (failure) =>
+        renderStatusLine(syncStatusEl, importErrorText(failure), "error"),
     });
     if (outcome.ok) renderSyncStatus(t1("importParsedPending", picked.name));
   } finally {
@@ -471,20 +525,29 @@ const confirmCard = createConfirmCard(
  * 批次 outcome 的公共尾段（issue #54 任务 E 收拢）：collect /
  * importCsvFromFile / runUploadBatch 三处的「outcome.ok ? 确认卡渲染 :
  * 错误状态行」合成一份。保留真实差异：meta（上传路径的替换提示 · 收录
- * 摘要）、errorLine（各路径文案与目标状态行不同）、onFailure（upload 失败
- * 先 restoreFromSnapshot 恢复被收起的确认卡——SW 整批拒绝时旧批次仍驻留
- * 内存，不恢复就成孤儿（code-review #22）；collect/import 失败时确认卡本
- * 就开着，无恢复动作，缺省即无）。成功侧的后续状态行（pendingConfirm /
- * importParsedPending）留在各调用点。
+ * 摘要）、errorLine（各路径文案与目标状态行不同；入参为失败分支形状，
+ * 文案由调用方渲染——架构审查 C 的类型化查表在各路径自己的适配器里）、
+ * onFailure（upload 失败先 restoreFromSnapshot 恢复被收起的确认卡——SW 整批
+ * 拒绝时旧批次仍驻留内存，不恢复就成孤儿（code-review #22）；collect/import
+ * 失败时确认卡本就开着，无恢复动作，缺省即无）。成功侧的后续状态行
+ * （pendingConfirm / importParsedPending）留在各调用点。
+ *
+ * 入参取三通道 outcome 的结构化超集（BatchOutcome 的码 union 收宽为
+ * string）：collect 的失败侧是 content/active-tab 层产出的**已本地化文案**
+ * （errorNoActiveTab 等），不是错误码——细节差异由各调用点的 errorLine 消化。
  */
+type BatchOutcomeLike =
+  | { ok: true; total: number; newCount: number; filteredCount?: number }
+  | { ok: false; error: string; detail?: string };
+
 function renderBatchOutcome(
-  outcome: BatchOutcome,
+  outcome: BatchOutcomeLike,
   sourceKey: ConfirmCardSnapshot["sourceKey"],
   opts: {
     /** 卡内 meta（上传路径：替换提示与收录摘要以「·」并置）。 */
     meta?: string;
-    /** 失败侧错误状态行。 */
-    errorLine(error: string): void;
+    /** 失败侧错误状态行（入参为失败分支：错误码或已本地化文案 + 可选 detail）。 */
+    errorLine(failure: { error: string; detail?: string }): void;
     /** 失败侧前置动作（upload：恢复确认卡）。 */
     onFailure?: () => void;
   },
@@ -500,7 +563,7 @@ function renderBatchOutcome(
     });
   } else {
     opts.onFailure?.();
-    opts.errorLine(outcome.error);
+    opts.errorLine(outcome);
   }
 }
 
@@ -585,8 +648,8 @@ async function runUploadBatch(
     // 断连（批次实际已丢），恢复后的确认会得到 SW 的明确错误
     //（no-pending-batch），可接受边界。
     onFailure: () => confirmCard.restoreFromSnapshot(),
-    errorLine: (error) =>
-      renderStatusLine(statusEl, t1("uploadFailed", error), "error"),
+    errorLine: (failure) =>
+      renderStatusLine(statusEl, uploadErrorText(failure), "error"),
   });
 }
 
@@ -676,6 +739,11 @@ async function refreshCounts(): Promise<void> {
 async function refreshLogin(): Promise<void> {
   const { loggedIn } = await chromeSwChannel.checkLogin();
   renderLogin(loggedIn ? "logged-in" : "logged-out");
+  // 登录恢复轮显式触发（B2：CHECK_LOGIN 已拔除副作用，改纯查询）：已登录
+  // 才发；空池跳过等准入策略在 SW 侧 push-trigger。fire-and-forget——
+  // SW 不可达静默，不阻塞登录态渲染。boot 与「检查登录」按钮共用本函数，
+  // 与旧 SW 内联副作用的触发面一致。
+  if (loggedIn) void chromeSwChannel.triggerPush();
 }
 
 async function checkLogin(): Promise<void> {
@@ -703,7 +771,8 @@ async function collect(): Promise<void> {
   try {
     const outcome = await requestCollection(chromeTabsGateway);
     renderBatchOutcome(outcome, "sourceCollect", {
-      errorLine: (error) => renderStatusLine(statusEl, error, "error"),
+      // collect 的失败侧是 active-tab/content 层的已本地化文案（非错误码）
+      errorLine: (failure) => renderStatusLine(statusEl, failure.error, "error"),
     });
     if (outcome.ok) {
       // 确认闸门：采集结果只在 SW 内存（待确认批次），此处仅展示预览
@@ -731,7 +800,7 @@ async function confirmPush(): Promise<void> {
       await refreshPushStatus();
       startPushStatusPolling();
     } else {
-      renderStatusLine(statusEl, t1("confirmFailed", outcome.error), "error");
+      renderStatusLine(statusEl, CONFIRM_ERROR_TEXTS[outcome.error], "error");
     }
   } finally {
     if (confirmPushButton) confirmPushButton.disabled = false;

@@ -3,11 +3,16 @@ import {
   CHECK_LOGIN,
   COLLECT_WORDS,
   CONFIRM_COLLECTED,
+  CONFIRM_ERRORS,
   DISCARD_COLLECTED,
   EXPORT_CSV,
+  EXPORT_CSV_ERRORS,
   GET_BATCH_STATE,
   GET_COUNTS,
   IMPORT_CSV,
+  IMPORT_CSV_ERRORS,
+  TRIGGER_PUSH,
+  UPLOAD_ERRORS,
   WORDS_COLLECTED,
   isCheckLoginMessage,
   isCheckLoginResponse,
@@ -17,8 +22,10 @@ import {
   isCollectWordsMessage,
   isExportCsvMessage,
   isExportCsvResponse,
+  isFailureOutcome,
   isGetCountsMessage,
   isImportCsvMessage,
+  isTriggerPushMessage,
   isUploadFileMessage,
   isUploadTextMessage,
   isBatchPreview,
@@ -189,15 +196,16 @@ describe("isCheckLoginMessage", () => {
 });
 
 describe("isCheckLoginResponse", () => {
-  it("接受 loggedIn=true/false 与 {ok:false,error}", () => {
+  it("接受 loggedIn=true/false 与已知错误码的失败分支", () => {
     expect(isCheckLoginResponse({ loggedIn: true })).toBe(true);
     expect(isCheckLoginResponse({ loggedIn: false })).toBe(true);
-    expect(isCheckLoginResponse({ ok: false, error: "boom" })).toBe(true);
+    expect(isCheckLoginResponse({ ok: false, error: "check-login-failed" })).toBe(true);
   });
 
-  it("拒绝畸形应答", () => {
+  it("拒绝畸形应答与未知错误码（架构审查 C：错误码收 union）", () => {
     expect(isCheckLoginResponse(null)).toBe(false);
     expect(isCheckLoginResponse({ loggedIn: "yes" })).toBe(false);
+    expect(isCheckLoginResponse({ ok: false, error: "boom" })).toBe(false);
     expect(isCheckLoginResponse({ ok: false })).toBe(false);
     expect(isCheckLoginResponse({ ok: true })).toBe(false);
   });
@@ -247,17 +255,79 @@ describe("isImportCsvMessage", () => {
 });
 
 describe("isExportCsvResponse", () => {
-  it("接受 {ok:true,csv} 与 {ok:false,error}", () => {
+  it("接受 {ok:true,csv} 与已知错误码的失败分支", () => {
     expect(isExportCsvResponse({ ok: true, csv: "lemma,flags\n" })).toBe(true);
-    expect(isExportCsvResponse({ ok: false, error: "boom" })).toBe(true);
+    expect(isExportCsvResponse({ ok: false, error: "export-failed" })).toBe(true);
+    expect(isExportCsvResponse({ ok: false, error: "export-unavailable" })).toBe(true);
   });
 
-  it("拒绝畸形应答", () => {
+  it("拒绝畸形应答与未知错误码（架构审查 C：错误码收 union）", () => {
     expect(isExportCsvResponse(null)).toBe(false);
     expect(isExportCsvResponse({ ok: true })).toBe(false);
     expect(isExportCsvResponse({ ok: true, csv: 1 })).toBe(false);
     expect(isExportCsvResponse({ ok: false })).toBe(false);
+    expect(isExportCsvResponse({ ok: false, error: "boom" })).toBe(false);
     expect(isExportCsvResponse("csv")).toBe(false);
+  });
+});
+
+describe("isFailureOutcome（架构审查 C：sw-channel 四份手写失败判定的统一谓词）", () => {
+  it("接受 {ok:false,error∈已知码}（含可选字符串 detail）", () => {
+    expect(isFailureOutcome({ ok: false, error: "confirm-failed" }, CONFIRM_ERRORS)).toBe(true);
+    expect(
+      isFailureOutcome(
+        { ok: false, error: "import-failed", detail: "bad.csv: line 3" },
+        IMPORT_CSV_ERRORS,
+      ),
+    ).toBe(true);
+    expect(isFailureOutcome({ ok: false, error: "upload-bad-suffix" }, UPLOAD_ERRORS)).toBe(true);
+  });
+
+  it("拒绝未知错误码（调用方归一为 *-unavailable）", () => {
+    expect(isFailureOutcome({ ok: false, error: "boom" }, CONFIRM_ERRORS)).toBe(false);
+    expect(isFailureOutcome({ ok: false, error: "export-failed" }, IMPORT_CSV_ERRORS)).toBe(false);
+  });
+
+  it("拒绝畸形 response：非对象 / ok 缺失或非 false / error 非字符串 / detail 非字符串", () => {
+    expect(isFailureOutcome(null, CONFIRM_ERRORS)).toBe(false);
+    expect(isFailureOutcome("garbage", CONFIRM_ERRORS)).toBe(false);
+    expect(isFailureOutcome({ error: "confirm-failed" }, CONFIRM_ERRORS)).toBe(false);
+    expect(isFailureOutcome({ ok: true, error: "confirm-failed" }, CONFIRM_ERRORS)).toBe(false);
+    expect(isFailureOutcome({ ok: false }, CONFIRM_ERRORS)).toBe(false);
+    expect(isFailureOutcome({ ok: false, error: 42 }, CONFIRM_ERRORS)).toBe(false);
+    expect(
+      isFailureOutcome({ ok: false, error: "import-failed", detail: 42 }, IMPORT_CSV_ERRORS),
+    ).toBe(false);
+  });
+
+  it("码清单锁定字面值（协议漂移即测试失败）", () => {
+    expect([...CONFIRM_ERRORS]).toEqual([
+      "no-pending-batch",
+      "confirm-failed",
+      "confirm-unavailable",
+    ]);
+    expect([...EXPORT_CSV_ERRORS]).toEqual(["export-failed", "export-unavailable"]);
+    expect([...IMPORT_CSV_ERRORS]).toEqual(["import-failed", "import-unavailable"]);
+    expect([...UPLOAD_ERRORS]).toEqual([
+      "upload-failed",
+      "upload-bad-suffix",
+      "empty-upload-batch",
+      "empty-upload-text",
+      "upload-unavailable",
+    ]);
+  });
+});
+
+describe("TRIGGER_PUSH（B2：CHECK_LOGIN 副作用拔除后的显式恢复轮通道）", () => {
+  it("锁定 type 字段字面值", () => {
+    expect(TRIGGER_PUSH).toBe("TRIGGER_PUSH");
+  });
+
+  it("守卫接受合法消息、拒绝其他 type 与畸形值", () => {
+    expect(isTriggerPushMessage({ type: "TRIGGER_PUSH" })).toBe(true);
+    expect(isTriggerPushMessage({ type: "RETRY_PUSH" })).toBe(false);
+    expect(isTriggerPushMessage(null)).toBe(false);
+    expect(isTriggerPushMessage(42)).toBe(false);
   });
 });
 

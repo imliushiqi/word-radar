@@ -57,9 +57,10 @@ export interface ComposeBadgeInput {
  * 推送运行 x/y > 暂停回执 ! > 待确认批次 ? > 完成回执 ✓ > 无。
  *
  * ? 高于 ✓ 的原因（issue #23 验收缺陷修复）：completed/paused 不会自动回到
- * idle——popup 打开时的 CHECK_LOGIN 会触发一轮推送（哪怕待推为空也会瞬间
- * completed），之后 ✓ 会永久驻留。若 ✓ 优先于 ?，待确认批次在任何一次
- * 推送之后都永远显示不出来（真机验收 #22/#23：? 从未出现）。
+ * idle——确认即推送或 popup boot 显式触发的恢复轮（TRIGGER_PUSH，B2 后
+ * CHECK_LOGIN 是纯查询、零副作用）都会让 phase 永久停在 completed，之后 ✓
+ * 会驻留到下一轮。若 ✓ 优先于 ?，待确认批次在任何一次推送之后都永远显示
+ * 不出来（真机验收 #22/#23：? 从未出现）。
  * 待确认批次是最需要用户当下注意的状态，故压过完成回执。
  */
 export function composeBadge(input: ComposeBadgeInput): BadgeSpec | null {

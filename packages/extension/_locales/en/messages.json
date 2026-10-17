@@ -139,9 +139,13 @@
     "message": "CSV exported",
     "description": "CSV export successful"
   },
-  "exportFailed": {
-    "message": "Export failed: $1",
-    "description": "Export failed, params: error message"
+  "errorExportFailed": {
+    "message": "Export failed",
+    "description": "Error code export-failed: export pipeline failed"
+  },
+  "errorExportUnavailable": {
+    "message": "Export failed — background not responding",
+    "description": "Error code export-unavailable: service worker unreachable or malformed response"
   },
   "noErrorLogs": {
     "message": "No error logs",
@@ -165,7 +169,15 @@
   },
   "importFailed": {
     "message": "Import failed: $1",
-    "description": "Import failed, params: error message"
+    "description": "Import failed with parse detail, params: detail message (filename + line)"
+  },
+  "errorImportFailed": {
+    "message": "Import failed",
+    "description": "Error code import-failed: pipeline failed without parse detail"
+  },
+  "errorImportUnavailable": {
+    "message": "Import failed — background not responding",
+    "description": "Error code import-unavailable: service worker unreachable or malformed response"
   },
   "uploadCollectingFile": {
     "message": "Collecting $1…",
@@ -219,9 +231,21 @@
     "message": "Some files could not be read; upload aborted",
     "description": "Aborted when any file in the upload batch fails to read (sweeper #25), no params"
   },
-  "uploadFailed": {
-    "message": "Upload collection failed: $1",
-    "description": "Upload collection failed, params: error message"
+  "errorUploadFailed": {
+    "message": "Upload collection failed",
+    "description": "Error code upload-failed: extraction / diff pipeline failed (details in error log)"
+  },
+  "errorUploadUnavailable": {
+    "message": "Upload collection failed — background not responding",
+    "description": "Error code upload-unavailable: service worker unreachable or malformed response"
+  },
+  "errorEmptyUploadBatch": {
+    "message": "No files to collect",
+    "description": "Error code empty-upload-batch: SW defensive guard for an empty file batch"
+  },
+  "errorEmptyUploadText": {
+    "message": "No text to collect",
+    "description": "Error code empty-upload-text: SW defensive guard for blank pasted text"
   },
   "uploadUnexpectedError": {
     "message": "Upload failed, please try again",
@@ -247,9 +271,17 @@
     "message": "Awaiting confirmation",
     "description": "Awaiting confirmation status"
   },
-  "confirmFailed": {
-    "message": "Confirmation failed: $1",
-    "description": "Confirmation failed, params: error message"
+  "errorNoPendingBatch": {
+    "message": "Nothing to confirm — collect or import first",
+    "description": "Error code no-pending-batch: confirm pressed with no resident batch"
+  },
+  "errorConfirmFailed": {
+    "message": "Confirm failed — batch kept, you can retry",
+    "description": "Error code confirm-failed: merging into the library failed, batch retained for retry"
+  },
+  "errorConfirmUnavailable": {
+    "message": "Confirm failed — background not responding",
+    "description": "Error code confirm-unavailable: service worker unreachable or malformed response"
   },
   "confirmedPushStarted": {
     "message": "Confirmed, push started",
@@ -287,13 +319,13 @@
     "message": "Confirm merge failed (batch $1 words retained for retry): $2",
     "description": "Confirm merge failed error, params: batch word count, error details"
   },
-  "errorImportFailed": {
+  "logImportFailed": {
     "message": "Import failed: $1",
-    "description": "Import failed error, params: error details"
+    "description": "Error-log summary for the import stage (developer-facing), params: error details"
   },
-  "errorUploadFailed": {
+  "logUploadFailed": {
     "message": "Upload collection failed: $1",
-    "description": "Upload collection failed error, params: error details"
+    "description": "Error-log summary for the upload stage (developer-facing), params: error details"
   },
   "toolsToggle": {
     "message": "Tools",

@@ -162,11 +162,13 @@ describe("CSV 导入（IMPORT_CSV，review S-3 同过确认闸门）", () => {
       type: IMPORT_CSV,
       csvText: "lemma,flags\nnewword,0\n,xyz\n",
       fileName: "broken.csv",
-    })) as { ok: false; error: string };
+    })) as { ok: false; error: string; detail?: string };
 
     expect(response.ok).toBe(false);
-    expect(response.error).toContain("broken.csv");
-    expect(response.error).toContain("line 3");
+    // 架构审查 C：类型化错误码 + detail（文件名与行号）
+    expect(response.error).toBe("import-failed");
+    expect(response.detail).toContain("broken.csv");
+    expect(response.detail).toContain("line 3");
     // 库不变：连第一行的 newword 也不能落库
     expect(await repository.getAll()).toEqual([{ lemma: "run", flags: 0 }]);
   });

@@ -528,7 +528,9 @@ test("failed upload restores the resident confirm card (code-review #22)", async
     runtime.sendMessage = (...args: unknown[]) => {
       const message = args[0] as { type?: string } | undefined;
       if (message?.type === "UPLOAD_FILE") {
-        return Promise.resolve({ ok: false, error: "e2e-simulated-rejection" });
+        // 架构审查 C 后协议只认已知错误码：模拟 SW 管线失败用真实码
+        // upload-failed（popup 按码渲染本地化文案，原始码不再透传界面）
+        return Promise.resolve({ ok: false, error: "upload-failed" });
       }
       return original(...args);
     };
@@ -541,9 +543,10 @@ test("failed upload restores the resident confirm card (code-review #22)", async
   await expect(page.getByTestId("overwrite-ask")).toBeVisible();
   await page.getByTestId("overwrite-accept").click();
 
-  // 失败反馈（error 豁免恒可见）+ 确认卡恢复为旧 collect 批（批次未成孤儿）
+  // 失败反馈（error 豁免恒可见，upload-failed 码渲染的本地化文案）
+  // + 确认卡恢复为旧 collect 批（批次未成孤儿）
   await expect(page.getByTestId("status")).toHaveText(
-    /上传采集失败：e2e-simulated-rejection/,
+    /上传采集失败，请重试/,
     { timeout: 10_000 },
   );
   await expect(page.getByTestId("confirm-summary")).toHaveText(

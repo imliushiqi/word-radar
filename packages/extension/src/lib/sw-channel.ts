@@ -6,30 +6,41 @@ import {
   DISCARD_COLLECTED,
   GET_PUSH_STATUS,
   RETRY_PUSH,
+  TRIGGER_PUSH,
   EXPORT_CSV,
   IMPORT_CSV,
   UPLOAD_FILE,
   UPLOAD_TEXT,
+  CONFIRM_ERRORS,
+  EXPORT_CSV_ERRORS,
+  IMPORT_CSV_ERRORS,
+  UPLOAD_ERRORS,
   isBatchPreview,
   isBatchStateResponse,
   isCounts,
   isExportCsvResponse,
+  isFailureOutcome,
   isPushStatus,
   type BatchSource,
   type BatchPreview,
   type CheckLoginResponse,
   type ConfirmCollectedMessage,
+  type ConfirmError,
   type Counts,
   type DiscardCollectedMessage,
   type PushStatus,
   type ExportCsvMessage,
+  type ExportCsvResponse,
   type GetBatchStateMessage,
   type GetCountsMessage,
   type ImportCsvMessage,
+  type ImportCsvError,
   type CheckLoginMessage,
+  type TriggerPushMessage,
   type UploadFileMessage,
   type UploadTextMessage,
   type UploadedFilePart,
+  type UploadError,
 } from "./messages.js";
 
 /**
@@ -43,21 +54,26 @@ import {
  * 畸形应答 / sendMessage 抛错（SW 未启动等）一律归一到各自的降级值，不向上层
  * 传播；唯二例外——retryPush 保持透传（popup 侧 try/finally 自决），
  * discardCollected fire-and-forget 静默吞错。
+ *
+ * 失败收窄（架构审查 C）统一走 messages.ts 的 isFailureOutcome（判定域 =
+ * 各操作错误码清单）：已知码原样透传（含可选 detail），未知码与畸形应答
+ * 一律归一为对应 *-unavailable——popup 按码查表渲染，原始码永不漏到界面。
  */
 /** 确认待确认批次（issue #22）的应答（popup 侧收窄后的形态）。 */
 export type ConfirmCollectedOutcome =
   | { ok: true; counts: Counts }
-  | { ok: false; error: string };
+  | { ok: false; error: ConfirmError };
 
-/** T11 导出应答（popup 侧收窄后的形态）。 */
-export type ExportCsvOutcome =
-  | { ok: true; csv: string }
-  | { ok: false; error: string };
+/** T11 导出应答（popup 侧收窄后的形态）＝ SW 应答本形（收窄只做归一降级）。 */
+export type ExportCsvOutcome = ExportCsvResponse;
 
-/** 批次驻留应答（popup 侧收窄后的形态）：CSV 导入 / 文件上传 / 粘贴文本三通道共用，成功为待确认批次预览。 */
+/** 批次驻留应答（popup 侧收窄后的形态）：CSV 导入 / 文件上传 / 粘贴文本三通道共用。 */
 export type BatchOutcome =
   | ({ ok: true } & BatchPreview)
-  | { ok: false; error: string };
+  | { ok: false; error: ImportCsvError | UploadError; detail?: string };
+
+/** 批次驻留应答的失败分支（popup 类型化渲染的入参）。 */
+export type BatchFailure = Extract<BatchOutcome, { ok: false }>;
 
 export interface SwChannel {
   /**
@@ -88,8 +104,8 @@ export interface SwChannel {
   retryPush(): Promise<void>;
   /**
    * T11 导出收窄：
-   * - SW 报 `{ok:true,csv}` / `{ok:false,error}` → 原样透传
-   * - 任何其他应答 / 抛错 → `{ok:false,"export-unavailable"}`（popup 只负责展示失败）
+   * - SW 报 `{ok:true,csv}` / 已知码失败 → 原样透传
+   * - 未知码 / 其他应答 / 抛错 → `{ok:false,"export-unavailable"}`（popup 只负责展示失败）
    */
   exportCsv(): Promise<ExportCsvOutcome>;
   /**
@@ -97,7 +113,7 @@ export interface SwChannel {
    * - SW 返回 BatchPreview（解析成功，批次已驻留）→ `{ok:true,total,newCount,filteredCount}`
    *   （filteredCount 必填化后恒透传；CSV 导入侧 SW 恒报 0，issue #58-6b）
    * - SW 返回 `{ok:false,error}`（坏 CSV：含文件名 + 行号）→ 原样透传
-   * - 任何其他应答 / 抛错 → `{ok:false,"import-unavailable"}`
+   * - 未知码 / 任何其他应答 / 抛错 → `{ok:false,"import-unavailable"}`
    */
   importCsv(csvText: string, fileName: string): Promise<BatchOutcome>;
   /** issue #24；#38 改文件批：把本地纯文本文件批（UPLOAD_TEXT_SUFFIXES）交给 SW（整批 = 一次采集，驻留待确认批次）。 */
@@ -108,6 +124,12 @@ export interface SwChannel {
   confirmCollected(): Promise<ConfirmCollectedOutcome>;
   /** 取消：丢弃 SW 内存中的待确认批次。fire-and-forget，失败不打扰用户。 */
   discardCollected(): Promise<void>;
+  /**
+   * B2：登录恢复轮的显式触发（CHECK_LOGIN 副作用拔除后的替代通道）。
+   * fire-and-forget：sendMessage 抛错（SW 不可达）静默吞掉，不阻塞登录态渲染；
+   * 空池跳过等准入策略在 SW 侧 push-trigger。
+   */
+  triggerPush(): Promise<void>;
 }
 
 export const chromeSwChannel: SwChannel = {
@@ -192,13 +214,11 @@ export const chromeSwChannel: SwChannel = {
           filteredCount: raw.filteredCount,
         };
       }
-      if (
-        typeof raw === "object" &&
-        raw !== null &&
-        (raw as { ok?: unknown }).ok === false &&
-        typeof (raw as { error?: unknown }).error === "string"
-      ) {
-        return { ok: false, error: (raw as { error: string }).error };
+      if (isFailureOutcome(raw, IMPORT_CSV_ERRORS)) {
+        // detail（坏 CSV 的文件名 + 行号）可选透传，缺省不带键
+        return raw.detail === undefined
+          ? { ok: false, error: raw.error }
+          : { ok: false, error: raw.error, detail: raw.detail };
       }
       return { ok: false, error: "import-unavailable" };
     } catch {
@@ -223,13 +243,8 @@ export const chromeSwChannel: SwChannel = {
       if (isCounts(raw)) {
         return { ok: true, counts: raw };
       }
-      if (
-        typeof raw === "object" &&
-        raw !== null &&
-        (raw as { ok?: unknown }).ok === false &&
-        typeof (raw as { error?: unknown }).error === "string"
-      ) {
-        return { ok: false, error: (raw as { error: string }).error };
+      if (isFailureOutcome(raw, CONFIRM_ERRORS)) {
+        return { ok: false, error: raw.error };
       }
       return { ok: false, error: "confirm-unavailable" };
     } catch {
@@ -245,15 +260,24 @@ export const chromeSwChannel: SwChannel = {
       // SW 不可达时批次同样只在内存，随 SW 生命周期消失
     }
   },
+
+  async triggerPush() {
+    const message: TriggerPushMessage = { type: TRIGGER_PUSH };
+    try {
+      await chrome.runtime.sendMessage(message);
+    } catch {
+      // SW 不可达：恢复轮无从谈起，静默（同 discardCollected 姿态）
+    }
+  },
 };
 
 /**
  * 上传两通道（UPLOAD_FILE / UPLOAD_TEXT）的应答同构，收窄逻辑抽成一份
- * （code-review Simplify）：
+ * （code-review Simplify；失败判定已统一到 isFailureOutcome，架构审查 C）：
  * - SW 返回 BatchPreview（提取成功，批次已驻留）→ `{ok:true,total,newCount,filteredCount}`
- * - SW 返回 `{ok:false,error}`（任一文件后缀非法等）→ 原样透传
- * - 任何其他应答 / 抛错 → `{ok:false}`（归一 error "upload-unavailable"，
- *   两条上传通道的失败反馈同文案）
+ *   （filteredCount 必填化后恒透传，issue #58-6b）
+ * - SW 返回已知码失败（含可选 detail）→ 原样透传
+ * - 未知码 / 其他应答 / 抛错 → `{ok:false,"upload-unavailable"}`（两通道同文案）
  */
 async function narrowUploadOutcome(
   send: () => Promise<unknown>,
@@ -270,13 +294,10 @@ async function narrowUploadOutcome(
         filteredCount: raw.filteredCount,
       };
     }
-    if (
-      typeof raw === "object" &&
-      raw !== null &&
-      (raw as { ok?: unknown }).ok === false &&
-      typeof (raw as { error?: unknown }).error === "string"
-    ) {
-      return { ok: false, error: (raw as { error: string }).error };
+    if (isFailureOutcome(raw, UPLOAD_ERRORS)) {
+      return raw.detail === undefined
+        ? { ok: false, error: raw.error }
+        : { ok: false, error: raw.error, detail: raw.detail };
     }
     return { ok: false, error: "upload-unavailable" };
   } catch {

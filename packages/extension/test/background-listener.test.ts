@@ -13,6 +13,7 @@ import {
   GET_BATCH_STATE,
   IMPORT_CSV,
   RETRY_PUSH,
+  TRIGGER_PUSH,
   GET_PUSH_STATUS,
   WORDS_COLLECTED,
 } from "../src/lib/messages.js";
@@ -178,8 +179,8 @@ describe("createBackgroundListener", () => {
   });
 });
 
-describe("createBackgroundListener CHECK_LOGIN（T09 + T10）", () => {
-  it("已登录 → 应答 {loggedIn:true} + 清除 badge + 非阻塞触发推送（login-recovery 走 startIfIdle，issue #57）", async () => {
+describe("createBackgroundListener CHECK_LOGIN（T09 + T10；B2 起纯查询）", () => {
+  it("已登录 → 应答 {loggedIn:true}；纯查询零副作用：不起轮、不查待推池、不写 badge", async () => {
     const repository = fakeRepository();
     const bbdcClient = fakeBbdcClient({
       checkLogin: vi.fn(async () => ({ loggedIn: true, resultCode: 200 })),
@@ -199,11 +200,11 @@ describe("createBackgroundListener CHECK_LOGIN（T09 + T10）", () => {
     expect(keepChannel).toBe(true);
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
     expect(bbdcClient.checkLogin).toHaveBeenCalledTimes(1);
-    // CHECK_LOGIN 不再写 badge（issue #26）
+    // CHECK_LOGIN 不再写 badge（issue #26），也不再内联恢复轮（B2 副作用拔除）
     expect(badge.set).not.toHaveBeenCalled();
     expect(sendResponse).toHaveBeenCalledWith({ loggedIn: true });
-    expect(push.startIfIdle).toHaveBeenCalledTimes(1);
-    expect(push.start).not.toHaveBeenCalled(); // login-recovery 不走置补轮标记的 start()
+    expect(push.start).not.toHaveBeenCalled();
+    expect(repository.listPending).not.toHaveBeenCalled();
   });
 
   it("check-login result_code 非 200 → 应答 {loggedIn:false} + 不触发 push；badge 不亮（issue #26：未登录不写 badge）", async () => {
@@ -227,51 +228,6 @@ describe("createBackgroundListener CHECK_LOGIN（T09 + T10）", () => {
     // CHECK_LOGIN 不写 badge（issue #26）
     expect(badge.set).not.toHaveBeenCalled();
     expect(sendResponse).toHaveBeenCalledWith({ loggedIn: false });
-    expect(push.start).not.toHaveBeenCalled();
-  });
-
-  it("已登录 + 待推池为空 → 不起推送（issue #36：零词恢复轮不空转出 completed 噪音回执）", async () => {
-    const repository = fakeRepository();
-    repository.listPending = vi.fn(async () => []);
-    const bbdcClient = fakeBbdcClient({
-      checkLogin: vi.fn(async () => ({ loggedIn: true, resultCode: 200 })),
-    });
-    const push = fakePushCoordinator();
-    const listener = createBackgroundListener({
-      repository,
-      bbdcClient,
-      pushCoordinator: push,
-    });
-    const sendResponse = vi.fn();
-
-    listener({ type: CHECK_LOGIN }, {}, sendResponse);
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
-
-    // 登录态照常应答，但 SW 保持 idle——popup 不再收到「推送完成 0/0/0」
-    expect(sendResponse).toHaveBeenCalledWith({ loggedIn: true });
-    expect(push.start).not.toHaveBeenCalled();
-  });
-
-  it("已登录 + 查库失败 → 跳过推送、登录态照常应答（与 resumePendingPush 同语义）", async () => {
-    const repository = fakeRepository();
-    repository.listPending = vi.fn(async () => {
-      throw new Error("db-unavailable");
-    });
-    const bbdcClient = fakeBbdcClient({
-      checkLogin: vi.fn(async () => ({ loggedIn: true, resultCode: 200 })),
-    });
-    const push = fakePushCoordinator();
-    const listener = createBackgroundListener({
-      repository,
-      bbdcClient,
-      pushCoordinator: push,
-    });
-    const sendResponse = vi.fn();
-
-    listener({ type: CHECK_LOGIN }, {}, sendResponse);
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
-
-    expect(sendResponse).toHaveBeenCalledWith({ loggedIn: true });
     expect(push.start).not.toHaveBeenCalled();
   });
 
@@ -343,6 +299,54 @@ describe("createBackgroundListener CHECK_LOGIN（T09 + T10）", () => {
     const sendResponse = vi.fn();
 
     expect(listener({ type: CHECK_LOGIN }, {}, sendResponse)).toBe(true);
+  });
+});
+
+describe("createBackgroundListener TRIGGER_PUSH（B2：登录恢复轮显式触发）", () => {
+  it("已登录后的显式触发：待推池非空 → 起一轮（login-recovery 准入）；不持有通道", async () => {
+    const repository = fakeRepository(); // 默认 listPending 返回 1 条待推
+    const push = fakePushCoordinator();
+    const listener = createBackgroundListener({ repository, pushCoordinator: push });
+    const sendResponse = vi.fn();
+
+    const keepChannel = listener({ type: TRIGGER_PUSH }, {}, sendResponse);
+
+    expect(keepChannel).toBe(false);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(repository.listPending).toHaveBeenCalledTimes(1);
+    expect(push.startIfIdle).toHaveBeenCalledTimes(1);
+    expect(push.start).not.toHaveBeenCalled(); // login-recovery 不走置补轮标记的 start()
+    expect(sendResponse).not.toHaveBeenCalled();
+  });
+
+  it("待推池为空 → 不起轮（issue #36：零词恢复轮不空转出 completed 噪音回执）", async () => {
+    const repository = fakeRepository();
+    repository.listPending = vi.fn(async () => []);
+    const push = fakePushCoordinator();
+    const listener = createBackgroundListener({ repository, pushCoordinator: push });
+
+    listener({ type: TRIGGER_PUSH }, {}, vi.fn());
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(push.start).not.toHaveBeenCalled();
+  });
+
+  it("查库失败 → 跳过（吞错不传播，下次唤醒再试）；login-recovery 不查相位", async () => {
+    const repository = fakeRepository();
+    repository.listPending = vi.fn(async () => {
+      throw new Error("db-unavailable");
+    });
+    const push = fakePushCoordinator();
+    push.getStatus = vi.fn(() => ({
+      phase: "running" as const,
+      total: 2, processed: 0, succeeded: 0, existing: 0, failed: 0, pending: 2,
+    }));
+    const listener = createBackgroundListener({ repository, pushCoordinator: push });
+
+    expect(() => listener({ type: TRIGGER_PUSH }, {}, vi.fn())).not.toThrow();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(push.start).not.toHaveBeenCalled();
   });
 });
 
@@ -464,7 +468,7 @@ describe("createBackgroundListener T11 CSV 导入/导出", () => {
     expect(sendResponse).toHaveBeenCalledWith({ total: 2, newCount: 1, filteredCount: 0 });
   });
 
-  it("IMPORT_CSV 坏 CSV：应答 {ok:false} 且错误含文件名与行号；不产生任何写入", async () => {
+  it("IMPORT_CSV 坏 CSV：应答 import-failed + detail（含文件名与行号）；不产生任何写入", async () => {
     const repository = fakeRepository();
     const push = fakePushCoordinator();
     const listener = createBackgroundListener({ repository, pushCoordinator: push });
@@ -484,10 +488,13 @@ describe("createBackgroundListener T11 CSV 导入/导出", () => {
     const response = sendResponse.mock.calls[0]?.[0] as {
       ok: false;
       error: string;
+      detail?: string;
     };
     expect(response.ok).toBe(false);
-    expect(response.error).toContain("broken.csv");
-    expect(response.error).toContain("line 3");
+    // 架构审查 C：类型化错误码 + detail（文件名与行号），细节不挤占 error 字段
+    expect(response.error).toBe("import-failed");
+    expect(response.detail).toContain("broken.csv");
+    expect(response.detail).toContain("line 3");
     expect(repository.countNew).not.toHaveBeenCalled();
     expect(repository.mergeCollected).not.toHaveBeenCalled();
     expect(push.start).not.toHaveBeenCalled();

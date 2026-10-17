@@ -14,6 +14,7 @@ import {
   isGetBatchStateMessage,
   isGetCountsMessage,
   isImportCsvMessage,
+  isTriggerPushMessage,
   isUploadFileMessage,
   isUploadTextMessage,
   isWordsCollectedMessage,
@@ -26,18 +27,23 @@ import {
   type CheckLoginResponse,
   type Counts,
   type ExportCsvResponse,
+  type FailureResponse,
+  type ImportCsvError,
   type ImportCsvResponse,
+  type PreviewError,
   type PushStatus,
   type UploadedFilePart,
+  type UploadError,
   type WordsCollectedMessage,
 } from "./messages.js";
 import { createBbdcClient, type BbdcClient } from "./bbdc-client.js";
-import { chromeActionBadge, composeBadge } from "./action-badge.js";
+import { chromeActionBadge } from "./action-badge.js";
 import { createPendingBatch, type BatchSource } from "./pending-batch.js";
 import { admitPushRound } from "./push-trigger.js";
-import { PushCoordinator } from "./push-coordinator.js";
+import { createPushRuntime } from "./push-runtime.js";
 import { createErrorLogger, type ErrorLogger } from "./error-log.js";
 import { getIntakeFilterSettings, type IntakeFilterSettings } from "./settings.js";
+import type { PushCoordinator } from "./push-coordinator.js";
 import { t1, t2 } from "./i18n.js";
 
 /** background 写入的 IndexedDB 仓储边界（service worker 独占）。 */
@@ -107,12 +113,15 @@ export interface BackgroundListenerDeps {
  * - DISCARD_COLLECTED：取消——丢弃内存中的待确认批次，不持有通道
  * - GET_COUNTS：返回当前计数
  * - CHECK_LOGIN（T09）：调 BbdcClient.checkLogin；应答 {loggedIn}。
+ *   纯查询（B2 副作用拔除）：登录恢复轮由 popup 显式发 TRIGGER_PUSH。
  *   登录状态不写 badge（issue #26）——未登录只在推送 paused 时经 "!" 表达
+ * - TRIGGER_PUSH（B2）：登录恢复轮的显式触发；准入策略（空池跳过 /
+ *   查库失败跳过）统一在 lib/push-trigger.ts
  * - EXPORT_CSV（T11）：getAll → core stringify，应答 {ok:true,csv}
- * - IMPORT_CSV（review S-3 改走确认闸门）：core parse（失败即应答错误，
- *   零写入）→ countNew 算新词 diff → 驻留待确认批次（与采集批次同形态，
- *   覆盖任何旧批次）→ 应答 {total,newCount}；不写库、不推送，入库与
- *   推送仅由 CONFIRM_COLLECTED 触发
+ * - IMPORT_CSV（review S-3 改走确认闸门）：core parse（失败即应答错误码
+ *   + detail，零写入）→ countNew 算新词 diff → 驻留待确认批次（与采集
+ *   批次同形态，覆盖任何旧批次）→ 应答 {total,newCount}；不写库、不推送，
+ *   入库与推送仅由 CONFIRM_COLLECTED 触发
  * - UPLOAD_FILE（issue #24，验收修订；#38 改文件批）：本地纯文本文件批
  *   （UPLOAD_TEXT_SUFFIXES 17 项）整批 = 一次采集——文本合并后走同一 core
  *   提取管线，驻留待确认批次（同采集语义）；任一文件后缀非法 → 整批拒绝、
@@ -129,23 +138,16 @@ export interface BackgroundListenerDeps {
  * 异步应答（WORDS_COLLECTED / CONFIRM_COLLECTED / GET_COUNTS / CHECK_LOGIN /
  * EXPORT_CSV / IMPORT_CSV / UPLOAD_FILE / UPLOAD_TEXT）通过
  * return true 保持消息通道，sendResponse 在仓库 promise resolve 时调用。
+ *
+ * 推送轮的 SW 侧运行时（PushCoordinator 装配 / keepalive 心跳 / badge /
+ * 错误落盘）在 lib/push-runtime.ts（架构审查 B1），本模块是纯路由 +
+ * 生产分支工作流，不再持有可变运行时状态。
  */
 export function createBackgroundListener(deps: BackgroundListenerDeps) {
   const bbdcClient = deps.bbdcClient ?? defaultBbdcClient();
   const actionBadge = deps.actionBadge ?? defaultActionBadge();
   const errorLogger = deps.errorLogger ?? createErrorLogger();
   const getFilterSettings = deps.getFilterSettings ?? getIntakeFilterSettings;
-  const pushCoordinator = deps.pushCoordinator ?? new PushCoordinator({
-    client: bbdcClient,
-    repository: deps.repository,
-    // MV3 SW idle keepalive：纯 fetch 循环不会重置 SW 的 30s idle 计时器，
-    // 长词表推送到一半 SW 会被静默杀掉。穿插一次扩展 API 调用即可重置。
-    sleep: swKeepAliveSleep,
-    // badge 进度（issue #23）：每词进度事件驱动 x/y 数字进度。
-    onProgress: () => renderBadge(),
-    // 错误日志（issue #25）：推送失败/登录失效暂停写入环形缓冲。
-    onError: (event) => errorLogger.log(event),
-  });
   /**
    * 待确认批次（issue #54 Wave D module 化）：只存活于 SW 内存（issue #22），
    * SW 被杀即丢弃——永不持久化；单驻留（下一次采集/导入/上传覆盖旧批）；
@@ -153,32 +155,31 @@ export function createBackgroundListener(deps: BackgroundListenerDeps) {
    * badge 联动由 onChange 订阅统一驱动，生产分支不再手工 renderBadge。
    */
   const pendingBatch = createPendingBatch();
-
-  /** 按优先级合成并写入 badge：推送 x/y > 暂停/完成回执 > 待确认 ?。 */
-  const renderBadge = (): void => {
-    const spec = composeBadge({
-      push: pushCoordinator.getStatus(),
-      hasPendingBatch: pendingBatch.source() !== null,
-    });
-    // badge 写失败不阻塞消息处理（SW 重启后 chrome.action 短暂不可用等）
-    void (spec ? actionBadge.set(spec.text, spec.color) : actionBadge.set(null))
-      .catch(() => undefined);
-  };
+  // 推送轮 SW 侧运行时（B1）：PushCoordinator 装配 + keepalive 心跳 +
+  // badge 进度 + 错误落盘全在 push-runtime，listener 只持引用做路由转发。
+  const { coordinator: pushCoordinator, renderBadge } = createPushRuntime({
+    client: bbdcClient,
+    repository: deps.repository,
+    actionBadge,
+    errorLogger,
+    hasPendingBatch: () => pendingBatch.source() !== null,
+    coordinator: deps.pushCoordinator,
+  });
 
   // badge 联动单一挂点（issue #54 Wave D）：批次 set / clear 自动重算。
   pendingBatch.onChange(renderBadge);
 
-  /** 生产分支工作结果的统一形状：成功驻留批 + 预览，失败为已格式化错误。 */
+  /** 生产分支工作结果的统一形状：成功驻留批 + 预览，失败为类型化错误码（+可选细节）。 */
   type ResideOutcome =
     | { entries: WordEntry[]; preview: BatchPreview }
-    | { ok: false; error: string };
+    | { ok: false; error: ImportCsvError | UploadError; detail?: string };
 
   /**
    * 四个生产分支（采集/导入/上传文件/上传文本）共用的驻留尾段（issue #54
    * Wave D）：工作 promise 落定后，「驻留 + badge 联动 + 预览应答」只经
    * pendingBatch module 一处（badge 重算由 onChange 订阅自动触发，分支内
    * 不再手工 renderBadge）。
-   * - 结果 {ok:false}（解析/校验拒绝，零写入）：错误写环形缓冲 + 原样应答；
+   * - 结果 {ok:false}（解析/校验拒绝，零写入）：错误写环形缓冲 + 按码应答；
    * - 管线异常（reject）：错误写环形缓冲（stage/文案随分支）+ errback 字面量；
    * - 采集分支 stage=null：预览失败无更多细节可报、不写日志（历史语义保持）。
    */
@@ -194,14 +195,14 @@ export function createBackgroundListener(deps: BackgroundListenerDeps) {
         source: BatchSource;
         stage: "import" | "upload";
         failText: (error: unknown) => string;
-        errback: string;
+        errback: ImportCsvError | UploadError;
       }
-    | { source: "collect"; stage: null; errback: string };
+    | { source: "collect"; stage: null; errback: PreviewError };
 
   function resideAndRespond(
     work: Promise<ResideOutcome>,
     branch: ResideBranch,
-    respond: (response: BatchPreview | { ok: false; error: string }) => void,
+    respond: (response: BatchPreview | FailureResponse<ImportCsvError | UploadError | PreviewError>) => void,
   ): void {
     void work
       .then((result) => {
@@ -211,7 +212,14 @@ export function createBackgroundListener(deps: BackgroundListenerDeps) {
           return;
         }
         if (branch.stage !== null) {
-          errorLogger.log({ stage: branch.stage, summary: result.error });
+          // detail（坏 CSV 的文件名 + 行号等）是日志的主体信息，随码一起落盘
+          errorLogger.log({
+            stage: branch.stage,
+            summary:
+              result.detail === undefined
+                ? result.error
+                : `${result.error}: ${result.detail}`,
+          });
         }
         respond(result);
       }, (error: unknown) => {
@@ -224,8 +232,9 @@ export function createBackgroundListener(deps: BackgroundListenerDeps) {
   }
 
   // SW 冷启动推送自动恢复（issue #26）：待推池非空且无轮在跑 → 自动起一轮。
+  // 准入策略（空池跳过 / 查库失败静默——下次 SW 唤醒再试）在 lib/push-trigger.ts。
   if (deps.resumeOnStart === true) {
-    void resumePendingPush({ repository: deps.repository, pushCoordinator });
+    void admitPushRound("cold-start", { repository: deps.repository, pushCoordinator });
   }
 
   return (
@@ -240,7 +249,7 @@ export function createBackgroundListener(deps: BackgroundListenerDeps) {
         | ExportCsvResponse
         | ImportCsvResponse
         | BatchStateResponse
-        | { ok: false; error: string },
+        | FailureResponse,
     ) => void,
   ): boolean => {
     if (isWordsCollectedMessage(message)) {
@@ -265,7 +274,9 @@ export function createBackgroundListener(deps: BackgroundListenerDeps) {
       }
       // 不在此清空批次（review St-1）：mergeCollected 失败时批次必须保留，
       // 用户重按「确认推送」即可重试；仅在合并成功后 clear。
-      void handleConfirm(batch.entries, deps.repository)
+      // （原 handleConfirm 一行包装已内联——F 清理。）
+      void deps.repository
+        .mergeCollected(batch.entries)
         .then((counts) => {
           pendingBatch.clear(); // 合并成功，批次生命周期结束（badge 由 onChange 联动）
           sendResponse(counts);
@@ -303,12 +314,20 @@ export function createBackgroundListener(deps: BackgroundListenerDeps) {
       void pushCoordinator.start();
       return false;
     }
+    if (isTriggerPushMessage(message)) {
+      // 登录恢复轮的显式触发（B2）：CHECK_LOGIN 拔除副作用后，恢复轮由
+      // popup 在登录检查成功后经本消息发起。准入策略（空池跳过 / 查库失败
+      // 跳过，issue #36）代码化在 lib/push-trigger.ts。
+      void admitPushRound("login-recovery", { repository: deps.repository, pushCoordinator });
+      return false;
+    }
     if (isGetPushStatusMessage(message)) {
       sendResponse(pushCoordinator.getStatus());
       return false;
     }
     if (isCheckLoginMessage(message)) {
-      handleCheckLogin(bbdcClient, pushCoordinator, deps.repository)
+      // 纯查询（B2 副作用拔除）：零副作用，恢复轮见 TRIGGER_PUSH 分支。
+      handleCheckLogin(bbdcClient)
         .then(({ loggedIn }) => {
           // badge 与登录状态解耦（issue #26）：未登录不亮 badge，登录失效经
           // 推送 paused 的 "!" 表达；CHECK_LOGIN 不再写 badge。
@@ -333,7 +352,7 @@ export function createBackgroundListener(deps: BackgroundListenerDeps) {
         {
           source: "import",
           stage: "import",
-          failText: (error) => t1("errorImportFailed", errorSummary(error)),
+          failText: (error) => t1("logImportFailed", errorSummary(error)),
           errback: "import-failed",
         },
         sendResponse,
@@ -356,7 +375,7 @@ export function createBackgroundListener(deps: BackgroundListenerDeps) {
         {
           source: "upload",
           stage: "upload",
-          failText: (error) => t1("errorUploadFailed", errorSummary(error)),
+          failText: (error) => t1("logUploadFailed", errorSummary(error)),
           errback: "upload-failed",
         },
         sendResponse,
@@ -378,7 +397,7 @@ export function createBackgroundListener(deps: BackgroundListenerDeps) {
         {
           source: "upload",
           stage: "upload",
-          failText: (error) => t1("errorUploadFailed", errorSummary(error)),
+          failText: (error) => t1("logUploadFailed", errorSummary(error)),
           errback: "upload-failed",
         },
         sendResponse,
@@ -407,14 +426,6 @@ async function handleWordsCollected(
   };
 }
 
-/** 确认：待确认批次合并入词库，返回最新计数（推送由调用方在应答后触发）。 */
-async function handleConfirm(
-  entries: WordEntry[],
-  repository: BackgroundRepository,
-): Promise<Counts> {
-  return repository.mergeCollected(entries);
-}
-
 /**
  * T11 导出：getAll → core stringifyWordListCsv（含已推位）。
  * 与 CLI merge 的消费端同源，导出的 CSV 可直接喂给 CLI。
@@ -428,9 +439,10 @@ async function handleExportCsv(
 
 /**
  * T11 导入（review S-3 改走确认闸门）：先整体解析（core parseWordListCsv），
- * 解析失败直接返回 {ok:false,error}（包装文件名 + core 报的行号），不产生
- * 任何写入、不覆盖待确认批次；解析成功算新词 diff（同采集预览，零网络），
- * 返回 {entries,preview} 由调用方驻留为待确认批次——不直接 mergeCollected。
+ * 解析失败返回类型化错误码 + detail（包装文件名 + core 报的行号，popup 侧
+ * 沿用既有插值文案），不产生任何写入、不覆盖待确认批次；解析成功算新词
+ * diff（同采集预览，零网络），返回 {entries,preview} 由调用方驻留为待确认
+ * 批次——不直接 mergeCollected。
  * （确认后的合并语义：同词 flags 按位或，已推不洗回待推。）
  */
 async function handleImportCsv(
@@ -439,14 +451,14 @@ async function handleImportCsv(
   repository: BackgroundRepository,
 ): Promise<
   | { entries: WordEntry[]; preview: BatchPreview }
-  | { ok: false; error: string }
+  | { ok: false; error: ImportCsvError; detail?: string }
 > {
   let entries: WordEntry[];
   try {
     entries = parseWordListCsv(csvText);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    return { ok: false, error: `${fileName}: ${detail}` };
+    return { ok: false, error: "import-failed", detail: `${fileName}: ${detail}` };
   }
   const newCount = await repository.countNew(entries);
   // CSV 不经提取管线、无收词过滤：filteredCount 恒为 0（BatchPreview 已必填，issue #58-6b）
@@ -456,11 +468,9 @@ async function handleImportCsv(
 /**
  * 上传文件采集（issue #24，验收修订；#38 v1.1-T1 改文件批）：一次上传的
  * 全部文件整批 = 一次采集。先逐文件校验后缀属于 UPLOAD_TEXT_SUFFIXES
- * （17 项纯文本）——任何一个非法 → 整批拒绝、零提取零写入（错误文案含
- * 首个非法文件名与支持后缀清单）；合法则全部文本以空行连接成单文本，
- * 走 core 提取管线（与网页采集同源）→ countNew 算新词 diff（零网络请求），
- * 返回 {entries,preview} 由调用方驻留为待确认批次（驻留即覆盖旧批次，
- * 单驻留语义不变）——不直接 mergeCollected。
+ * （17 项纯文本）——任何一个非法 → 整批拒绝、零提取零写入（错误码
+ * upload-bad-suffix + detail 为首个非法文件名，popup 侧格式化文案）；合法
+ * 则全部文本以空行连接成单文本，走共用提取尾段。
  *
  * .csv 特例（用户明确决策）：上传入口的 .csv 走自然语言提取管线（从文本中
  * 提词），不是 IMPORT_CSV 的 lemma,flags 结构化解析——结构化词表只走导入。
@@ -468,61 +478,77 @@ async function handleImportCsv(
 async function handleUploadFile(
   files: UploadedFilePart[],
   deps: {
-    repository: BackgroundRepository;
+    repository: Pick<BackgroundRepository, "countNew">;
     extract: (text: string, options?: ExtractOptions) => ExtractResult;
     getFilterSettings: () => Promise<IntakeFilterSettings>;
   },
 ): Promise<
   | { entries: WordEntry[]; preview: BatchPreview }
-  | { ok: false; error: string }
+  | { ok: false; error: UploadError; detail?: string }
 > {
   // 空批防御（code-review P1）：popup 三入口已挡空数组，这里兜底——空批
   // 穿透会在 SW 驻留 0 词批次（0 词确认卡 + "?" badge）。零写入零驻留。
   if (files.length === 0) {
     return { ok: false, error: "empty-upload-batch" };
   }
-  // 后缀校验前置：任何文件非法 → 整批拒绝（issue #38 验收：错误含文件名与清单）。
-  // 后缀判定用 messages.ts 的 suffixOf，与 popup 拖放过滤同源（code-review P0：
-  // 此前 lower.endsWith(".suffix") 会把点开头的 ".txt" 误判为合法）。
+  // 后缀校验前置：任何文件非法 → 整批拒绝（issue #38 验收：错误含文件名，
+  // 经 upload-bad-suffix + detail 传递；后缀清单由 popup 按同一协议常量
+  // formatSuffixList 格式化，两层永不分歧）。后缀判定用 messages.ts 的
+  // suffixOf，与 popup 拖放过滤同源（code-review P0：此前 lower.endsWith
+  // (".suffix") 会把点开头的 ".txt" 误判为合法）。
   const allow = new Set<string>(UPLOAD_TEXT_SUFFIXES);
   for (const file of files) {
     if (!allow.has(suffixOf(file.name))) {
-      const list = UPLOAD_TEXT_SUFFIXES.map((suffix) => `.${suffix}`).join(" / ");
-      return { ok: false, error: t2("errorOnlyTextFiles", file.name, list) };
+      return { ok: false, error: "upload-bad-suffix", detail: file.name };
     }
   }
-  // 整批 = 一次采集：全部文件文本合并成单文本，只跑一次提取；
-  // 提取前读收词过滤开关（issue #43），与网页采集同一判据
-  const text = files.map((file) => file.text).join("\n\n");
-  const { entries, filteredCount } = await extractWithFilters(text, deps);
-  const newCount = await deps.repository.countNew(entries);
-  return { entries, preview: { total: entries.length, newCount, filteredCount } };
+  // 整批 = 一次采集：全部文件文本合并成单文本，只跑一次提取（共用尾段）。
+  return extractAndPreview(
+    files.map((file) => file.text).join("\n\n"),
+    deps,
+  );
 }
 
 /**
  * 上传粘贴文本（issue #42 决议 A3）：text 不过白名单、无后缀校验、无上限
- * ——与网页采集的整页文本同一待遇，直接进 core 提取管线 → countNew 算新词
- * diff（零网络请求），返回 {entries,preview} 由调用方驻留为待确认批次
- * （驻留即覆盖旧批次，单驻留语义不变）——不直接 mergeCollected。
- * 空文本防御（sweeper #26，与 UPLOAD_FILE 的空批防御对称）：popup 侧
- * uploadFromPaste 已挡空串，这里是 SW 防御层——全空白文本拒绝，零驻留
- * 零写入。注意：非空文本提取 0 词是合法结果，照常驻留出 0 词卡（与网页
- * 采集空页语义一致），不拦。
+ * ——与网页采集的整页文本同一待遇，直接进共用提取尾段。空文本防御
+ * （sweeper #26，与 UPLOAD_FILE 的空批防御对称）：popup 侧 uploadFromPaste
+ * 已挡空串，这里是 SW 防御层——全空白文本拒绝，零驻留零写入。注意：非空
+ * 文本提取 0 词是合法结果，照常驻留出 0 词卡（与网页采集空页语义一致），
+ * 不拦。
  */
 async function handleUploadText(
   text: string,
   deps: {
-    repository: BackgroundRepository;
+    repository: Pick<BackgroundRepository, "countNew">;
     extract: (text: string, options?: ExtractOptions) => ExtractResult;
     getFilterSettings: () => Promise<IntakeFilterSettings>;
   },
 ): Promise<
   | { entries: WordEntry[]; preview: BatchPreview }
-  | { ok: false; error: string }
+  | { ok: false; error: UploadError; detail?: string }
 > {
   if (text.trim() === "") {
     return { ok: false, error: "empty-upload-text" };
   }
+  return extractAndPreview(text, deps);
+}
+
+/**
+ * 上传两通道共用的提取尾段（F 清理：原 handleUploadFile / handleUploadText
+ * 尾部逐行相同，合并于此；差异只剩各自的空批/空文本守卫与后缀校验）：
+ * 提取前读收词过滤开关（issue #43，与网页采集同一判据）→ core 提取 →
+ * countNew 算新词 diff（零网络请求）→ {entries,preview} 由调用方驻留为
+ * 待确认批次（驻留即覆盖旧批次，单驻留语义不变）——不直接 mergeCollected。
+ */
+async function extractAndPreview(
+  text: string,
+  deps: {
+    repository: Pick<BackgroundRepository, "countNew">;
+    extract: (text: string, options?: ExtractOptions) => ExtractResult;
+    getFilterSettings: () => Promise<IntakeFilterSettings>;
+  },
+): Promise<{ entries: WordEntry[]; preview: BatchPreview }> {
   const { entries, filteredCount } = await extractWithFilters(text, deps);
   const newCount = await deps.repository.countNew(entries);
   return { entries, preview: { total: entries.length, newCount, filteredCount } };
@@ -546,40 +572,23 @@ async function extractWithFilters(
 }
 
 /**
- * T09 登录检查：返回 {loggedIn}。badge 与登录状态已解耦（issue #26）——
- * 未登录不写 badge，登录失效由推送 paused 的 "!" 表达。
+ * T09 登录检查（纯查询，B2 副作用拔除）：返回 {loggedIn}。曾经的「成功即
+ * admitPushRound("login-recovery")」内联副作用已拔除——查询语义的接口不再
+ * 携带推送副作用（issue #23「✓ 永久驻留」bug 的根因；当年的修复打在
+ * composeBadge 的 ? > ✓ 优先级上），恢复轮改由 popup 在拿到登录态后显式发
+ * TRIGGER_PUSH。badge 与登录状态解耦（issue #26）——未登录不写 badge，
+ * 登录失效由推送 paused 的 "!" 表达。
  */
 async function handleCheckLogin(
   bbdcClient: BackgroundBbdcClient,
-  pushCoordinator: PushCoordinator,
-  repository: Pick<BackgroundRepository, "listPending">,
 ): Promise<{ loggedIn: boolean }> {
   try {
     const result = await bbdcClient.checkLogin();
-    if (result.loggedIn) {
-      // 登录恢复轮的准入策略（空池跳过 / 查库失败跳过）已代码化在
-      // lib/push-trigger.ts——「确认即推送是唯一路径」的不变量锚点也在那里。
-      await admitPushRound("login-recovery", { repository, pushCoordinator });
-      return { loggedIn: true };
-    }
-    return { loggedIn: false };
+    return { loggedIn: result.loggedIn };
   } catch {
     // 任何 BbdcAuthError / BbdcApiError / 网络错误：保守视为未登录
     return { loggedIn: false };
   }
-}
-
-/**
- * 推送自动恢复（issue #26，spec「推送自动恢复」）：SW 冷启动时若待推池
- * 非空且无推送轮在跑（status 为 idle），自动起一轮推送。覆盖浏览器启动、
- * 扩展安装/更新、任何事件唤醒 SW 的场景；PushCoordinator.start() 自带
- * 去重（已运行时返回同一 promise），调用方无需额外守卫。查库失败静默——
- * 下次 SW 唤醒会再试。
- */
-export async function resumePendingPush(
-  deps: { repository: Pick<BackgroundRepository, "listPending">; pushCoordinator: PushCoordinator },
-): Promise<void> {
-  await admitPushRound("cold-start", deps);
 }
 
 // ---------------------------------------------------------------------------
@@ -596,27 +605,4 @@ function defaultActionBadge(): ActionBadgeGateway {
 
 function errorSummary(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-/**
- * 带扩展 API 心跳的 sleep：距上次心跳超过 20s 时调一次
- * `chrome.runtime.getPlatformInfo()`（无副作用的扩展 API 调用会重置 MV3
- * SW 的 idle 计时器），防止长推送循环被 idle kill。非扩展环境（单测）
- * 退化为纯 sleep。
- */
-const KEEPALIVE_INTERVAL = 20_000;
-let lastKeepalive = 0;
-
-export async function swKeepAliveSleep(milliseconds: number): Promise<void> {
-  const runtimeApi = (globalThis as { chrome?: { runtime?: { getPlatformInfo?: () => Promise<unknown> } } })
-    .chrome?.runtime;
-  if (runtimeApi?.getPlatformInfo && Date.now() - lastKeepalive > KEEPALIVE_INTERVAL) {
-    lastKeepalive = Date.now();
-    try {
-      await runtimeApi.getPlatformInfo();
-    } catch {
-      // 心跳失败不影响 sleep 语义
-    }
-  }
-  await new Promise((resolve) => setTimeout(resolve, milliseconds));
 }

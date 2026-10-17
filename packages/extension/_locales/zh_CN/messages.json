@@ -139,9 +139,13 @@
     "message": "已导出 CSV",
     "description": "CSV导出成功"
   },
-  "exportFailed": {
-    "message": "导出失败：$1",
-    "description": "导出失败，参数：错误信息"
+  "errorExportFailed": {
+    "message": "导出失败",
+    "description": "错误码 export-failed：导出管线失败"
+  },
+  "errorExportUnavailable": {
+    "message": "导出失败，后台未响应",
+    "description": "错误码 export-unavailable：后台不可达或应答畸形"
   },
   "noErrorLogs": {
     "message": "暂无错误日志",
@@ -165,7 +169,15 @@
   },
   "importFailed": {
     "message": "导入失败：$1",
-    "description": "导入失败，参数：错误信息"
+    "description": "导入失败（带解析细节），参数：细节信息（文件名 + 行号）"
+  },
+  "errorImportFailed": {
+    "message": "导入失败，请重试",
+    "description": "错误码 import-failed：管线失败（无解析细节，细节在错误日志）"
+  },
+  "errorImportUnavailable": {
+    "message": "导入失败，后台未响应",
+    "description": "错误码 import-unavailable：后台不可达或应答畸形"
   },
   "uploadCollectingFile": {
     "message": "上传采集 $1 中…",
@@ -219,9 +231,21 @@
     "message": "部分文件读取失败，上传已中止",
     "description": "上传批任一文件读取失败的中止反馈（sweeper #25），无参数"
   },
-  "uploadFailed": {
-    "message": "上传采集失败：$1",
-    "description": "上传采集失败，参数：错误信息"
+  "errorUploadFailed": {
+    "message": "上传采集失败，请重试",
+    "description": "错误码 upload-failed：提取 / 新词 diff 管线失败（细节在错误日志）"
+  },
+  "errorUploadUnavailable": {
+    "message": "上传采集失败，后台未响应",
+    "description": "错误码 upload-unavailable：后台不可达或应答畸形"
+  },
+  "errorEmptyUploadBatch": {
+    "message": "没有可采集的文件",
+    "description": "错误码 empty-upload-batch：空文件批的 SW 防御层"
+  },
+  "errorEmptyUploadText": {
+    "message": "没有可采集的文本",
+    "description": "错误码 empty-upload-text：全空白粘贴文本的 SW 防御层"
   },
   "uploadUnexpectedError": {
     "message": "上传失败，请重试",
@@ -247,9 +271,17 @@
     "message": "待确认",
     "description": "待确认状态"
   },
-  "confirmFailed": {
-    "message": "确认失败：$1",
-    "description": "确认失败，参数：错误信息"
+  "errorNoPendingBatch": {
+    "message": "没有待确认的批次，请先采集或导入",
+    "description": "错误码 no-pending-batch：无驻留批时确认（重复确认 / 取消后确认）"
+  },
+  "errorConfirmFailed": {
+    "message": "确认失败，批次已保留，可重试",
+    "description": "错误码 confirm-failed：合并入词库失败，批次保留待重试"
+  },
+  "errorConfirmUnavailable": {
+    "message": "确认失败，后台未响应",
+    "description": "错误码 confirm-unavailable：后台不可达或应答畸形"
   },
   "confirmedPushStarted": {
     "message": "已确认，推送已启动",
@@ -287,13 +319,13 @@
     "message": "合并入库失败（批次 $1 词已保留待重试）：$2",
     "description": "确认合并失败错误，参数：批次词数、错误详情"
   },
-  "errorImportFailed": {
+  "logImportFailed": {
     "message": "导入失败：$1",
-    "description": "导入失败错误，参数：错误详情"
+    "description": "错误日志 import 阶段摘要（面向开发者），参数：错误详情"
   },
-  "errorUploadFailed": {
+  "logUploadFailed": {
     "message": "上传采集失败：$1",
-    "description": "上传采集失败错误，参数：错误详情"
+    "description": "错误日志 upload 阶段摘要（面向开发者），参数：错误详情"
   },
   "toolsToggle": {
     "message": "工具",

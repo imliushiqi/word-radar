@@ -45,10 +45,12 @@ export function isCounts(value: unknown): value is Counts {
  *   直进提取管线——无文件名/后缀概念、不过白名单，同过确认闸门）
  * - popup → background（issue #54 Wave D）：`GET_BATCH_STATE`（查询 SW 内存
  *   中驻留待确认批次的来源——覆盖闸门的真相查询，popup 不再养影子记忆）
+ * - popup → background（架构审查 B2）：`TRIGGER_PUSH`（登录检查成功后显式
+ *   触发一轮登录恢复推送；CHECK_LOGIN 自此是纯查询，副作用已拔除）
  *
  * background 是 WORDS_COLLECTED / GET_COUNTS / CONFIRM_COLLECTED /
- * DISCARD_COLLECTED / EXPORT_CSV / IMPORT_CSV / UPLOAD_FILE / UPLOAD_TEXT 的
- * 唯一接收方
+ * DISCARD_COLLECTED / EXPORT_CSV / IMPORT_CSV / UPLOAD_FILE / UPLOAD_TEXT /
+ * TRIGGER_PUSH 的唯一接收方
  * （独占 IndexedDB 写入 + 推送调度 + 所有 HTTP）。
  */
 
@@ -59,6 +61,7 @@ export const DISCARD_COLLECTED = "DISCARD_COLLECTED" as const;
 export const GET_COUNTS = "GET_COUNTS" as const;
 export const CHECK_LOGIN = "CHECK_LOGIN" as const;
 export const RETRY_PUSH = "RETRY_PUSH" as const;
+export const TRIGGER_PUSH = "TRIGGER_PUSH" as const;
 export const GET_PUSH_STATUS = "GET_PUSH_STATUS" as const;
 export const EXPORT_CSV = "EXPORT_CSV" as const;
 export const IMPORT_CSV = "IMPORT_CSV" as const;
@@ -125,6 +128,16 @@ export function suffixOf(name: string): string {
 }
 
 /**
+ * 白名单后缀的人类可读清单（".txt / .md / …"）：SW 整批拒绝的 detail 渲染
+ * 与 popup 的错误文案共用同一份格式化，两层永不分歧。
+ */
+export function formatSuffixList(
+  suffixes: readonly string[] = UPLOAD_TEXT_SUFFIXES,
+): string {
+  return suffixes.map((suffix) => `.${suffix}`).join(" / ");
+}
+
+/**
  * 推送轮状态。唯一定义在 push-coordinator（生产者：PushProgress，与
  * PushCoordinator.getStatus / 进度回调同型），此处别名 re-export 供消息协议
  * 消费方沿用 PushStatus 名（同构双胞胎合一，issue #54 Wave B）。
@@ -148,6 +161,13 @@ export function isPushStatus(value: unknown): value is PushStatus {
 
 export interface RetryPushMessage { type: typeof RETRY_PUSH }
 export interface GetPushStatusMessage { type: typeof GET_PUSH_STATUS }
+
+/**
+ * popup → background（架构审查 B2）：登录恢复轮的显式触发。与 RETRY_PUSH
+ * 的语义分界：RETRY 是用户显式重试（无条件 start），本消息是恢复兜底——
+ * 准入策略（空池跳过 / 查库失败跳过，issue #36）统一在 SW 侧 push-trigger。
+ */
+export interface TriggerPushMessage { type: typeof TRIGGER_PUSH }
 
 /** popup → content：请求对当前活动标签页执行一次采集。 */
 export interface CollectWordsMessage {
@@ -283,13 +303,112 @@ export interface GetBatchStateMessage {
 /** background → popup 的批次状态应答：source 为三来源之一，无驻留批为 null。 */
 export type BatchStateResponse = { source: BatchSource | null };
 
+// ---------------------------------------------------------------------------
+// 错误码协议（issue #54 架构审查 C）：SW → popup 应答失败分支的 error 字段
+// 唯一定义在此（守卫与类型之家），按操作分组。「*-unavailable」成员仅由
+// popup 侧 sw-channel 在 SW 不可达 / 应答畸形时归一产生，SW 永不产生。
+// popup 消费端按码查表渲染本地化文案，原始码不再漏到界面；带细节的真错误
+// （CSV 行号 / 非法后缀文件名）走可选 detail 自由文本，插值只留给它们。
+// ---------------------------------------------------------------------------
+
+/** 确认操作（CONFIRM_COLLECTED）的错误码。 */
+export type ConfirmError =
+  | "no-pending-batch" // 无驻留批（重复确认 / 取消后确认）
+  | "confirm-failed" // 合并入词库失败（批次保留，可重试）
+  | "confirm-unavailable"; // sw-channel 归一：SW 不可达 / 应答畸形
+
+/** CSV 导出（EXPORT_CSV）的错误码。 */
+export type ExportCsvError = "export-failed" | "export-unavailable";
+
+/** CSV 导入（IMPORT_CSV）的错误码；解析失败另带 detail（文件名 + 行号）。 */
+export type ImportCsvError = "import-failed" | "import-unavailable";
+
+/** 上传采集（UPLOAD_FILE / UPLOAD_TEXT）的错误码。 */
+export type UploadError =
+  | "upload-failed" // 提取 / 新词 diff 管线失败（细节已写错误日志）
+  | "upload-bad-suffix" // 任一文件后缀非法 → 整批拒绝（detail = 首个非法文件名）
+  | "empty-upload-batch" // 空文件批（SW 防御层，popup 三入口已挡）
+  | "empty-upload-text" // 全空白粘贴文本（SW 防御层，popup 已挡）
+  | "upload-unavailable"; // sw-channel 归一：SW 不可达 / 应答畸形
+
+/** 登录检查（CHECK_LOGIN）的错误码（SW 兜底分支；popup 侧归一为未登录）。 */
+export type CheckLoginError = "check-login-failed";
+
+/** 计数查询（GET_COUNTS）的错误码（popup 侧降级骨架，不出界面）。 */
+export type CountsError = "counts-failed";
+
+/** 采集预览（WORDS_COLLECTED 应答）的错误码（content script 转「请重新采集」，不直达用户）。 */
+export type PreviewError = "preview-failed";
+
+/**
+ * SW 侧实际产生的各操作错误码清单（isFailureOutcome 的判定域，含归一码——
+ * SW 产生归一码虽不可能，放行无害）。新增码四处缺一都会被拦下：先进
+ * union（编译）、再进清单（本文件的字面值锁定测试）、最后补 popup 文案表
+ * （Record 键全量，编译）与三个 locale（locale 单测）。
+ */
+export const CONFIRM_ERRORS = [
+  "no-pending-batch",
+  "confirm-failed",
+  "confirm-unavailable",
+] as const satisfies readonly ConfirmError[];
+export const EXPORT_CSV_ERRORS = [
+  "export-failed",
+  "export-unavailable",
+] as const satisfies readonly ExportCsvError[];
+export const IMPORT_CSV_ERRORS = [
+  "import-failed",
+  "import-unavailable",
+] as const satisfies readonly ImportCsvError[];
+export const UPLOAD_ERRORS = [
+  "upload-failed",
+  "upload-bad-suffix",
+  "empty-upload-batch",
+  "empty-upload-text",
+  "upload-unavailable",
+] as const satisfies readonly UploadError[];
+export const CHECK_LOGIN_ERRORS = [
+  "check-login-failed",
+] as const satisfies readonly CheckLoginError[];
+
+/**
+ * SW 应答失败分支的单一守卫：{ok:false, error} 且 error 为该操作的已知码
+ * （可选 detail 须为字符串）。sw-channel 的收窄据此收敛（原三份手写形状
+ * 判定 + exportCsv 的 messages 守卫统一到此）；畸形应答返回 false，由调用
+ * 方归一为对应 *-unavailable。
+ */
+export function isFailureOutcome<E extends string>(
+  value: unknown,
+  codes: readonly E[],
+): value is { ok: false; error: E; detail?: string } {
+  if (!isObject(value)) return false;
+  return (
+    value.ok === false &&
+    typeof value.error === "string" &&
+    (codes as readonly string[]).includes(value.error) &&
+    (value.detail === undefined || typeof value.detail === "string")
+  );
+}
+
+/**
+ * SW 应答失败分支的统一形状：类型化错误码 + 可选细节（自由文本，只给带
+ * 细节的真错误）。sendResponse 联合与 resideAndRespond 的 respond 均以此
+ * 收口，不再出现裸 string error。
+ */
+export type FailureResponse<E extends string = ConfirmError | CountsError | ImportCsvError | UploadError | PreviewError> = {
+  ok: false;
+  error: E;
+  detail?: string;
+};
+
 /** service worker → popup 的导出应答。 */
 export type ExportCsvResponse =
   | { ok: true; csv: string }
-  | { ok: false; error: string };
+  | { ok: false; error: ExportCsvError };
 
-/** service worker → popup 的导入应答：成功为待确认批次预览，失败为错误。 */
-export type ImportCsvResponse = BatchPreview | { ok: false; error: string };
+/** service worker → popup 的导入应答：成功为待确认批次预览，失败为错误码（+解析细节）。 */
+export type ImportCsvResponse =
+  | BatchPreview
+  | { ok: false; error: ImportCsvError; detail?: string };
 
 /**
  * service worker → popup 的登录检查应答：
@@ -300,7 +419,7 @@ export type ImportCsvResponse = BatchPreview | { ok: false; error: string };
 export type CheckLoginResponse =
   | { loggedIn: true }
   | { loggedIn: false }
-  | { ok: false; error: string };
+  | { ok: false; error: CheckLoginError };
 
 export type ExtensionMessage =
   | CollectWordsMessage
@@ -310,6 +429,7 @@ export type ExtensionMessage =
   | GetCountsMessage
   | CheckLoginMessage
   | RetryPushMessage
+  | TriggerPushMessage
   | GetPushStatusMessage
   | ExportCsvMessage
   | ImportCsvMessage
@@ -386,6 +506,10 @@ export function isRetryPushMessage(value: unknown): value is RetryPushMessage {
   return isObject(value) && value.type === RETRY_PUSH;
 }
 
+export function isTriggerPushMessage(value: unknown): value is TriggerPushMessage {
+  return isObject(value) && value.type === TRIGGER_PUSH;
+}
+
 export function isGetPushStatusMessage(value: unknown): value is GetPushStatusMessage {
   return isObject(value) && value.type === GET_PUSH_STATUS;
 }
@@ -454,16 +578,15 @@ export function isBatchStateResponse(value: unknown): value is BatchStateRespons
 export function isExportCsvResponse(value: unknown): value is ExportCsvResponse {
   if (!isObject(value)) return false;
   if (value.ok === true) return typeof value.csv === "string";
-  if (value.ok === false) return typeof value.error === "string";
-  return false;
+  // 失败分支走统一谓词（架构审查 C）：未知码一律拒绝，sw-channel 归一降级
+  return isFailureOutcome(value, EXPORT_CSV_ERRORS);
 }
 
 export function isCheckLoginResponse(value: unknown): value is CheckLoginResponse {
   if (!isObject(value)) return false;
   if (value.loggedIn === true) return true;
   if (value.loggedIn === false) return true;
-  if (value.ok === false) return typeof value.error === "string";
-  return false;
+  return isFailureOutcome(value, CHECK_LOGIN_ERRORS);
 }
 
 export function isCollectResponse(value: unknown): value is CollectResponse {

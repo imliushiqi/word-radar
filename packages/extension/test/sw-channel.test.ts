@@ -178,7 +178,7 @@ describe("chromeSwChannel.exportCsv（原 fetchExportCsv 语义迁移）", () =>
     expect(sendMessage).toHaveBeenCalledWith({ type: EXPORT_CSV });
   });
 
-  it("{ok:false,error} 原样透传", async () => {
+  it("{ok:false,error} 已知码原样透传", async () => {
     resolveWith({ ok: false, error: "export-failed" });
     await expect(chromeSwChannel.exportCsv()).resolves.toEqual({
       ok: false,
@@ -186,15 +186,19 @@ describe("chromeSwChannel.exportCsv（原 fetchExportCsv 语义迁移）", () =>
     });
   });
 
-  it("畸形应答归一为 {ok:false,export-unavailable}", async () => {
+  it("未知错误码 / 畸形应答 / sendMessage 抛错归一为 {ok:false,export-unavailable}", async () => {
+    resolveWith({ ok: false, error: "boom" });
+    await expect(chromeSwChannel.exportCsv()).resolves.toEqual({
+      ok: false,
+      error: "export-unavailable",
+    });
+
     resolveWith("garbage");
     await expect(chromeSwChannel.exportCsv()).resolves.toEqual({
       ok: false,
       error: "export-unavailable",
     });
-  });
 
-  it("sendMessage 抛错归一为 {ok:false,export-unavailable}，不传播", async () => {
     rejectWith(new Error("Could not establish connection"));
     await expect(chromeSwChannel.exportCsv()).resolves.toEqual({
       ok: false,
@@ -225,21 +229,28 @@ describe("chromeSwChannel.importCsv（原 importCsv 语义迁移）", () => {
     ).resolves.toEqual({ ok: true, total: 8, newCount: 5, filteredCount: 9 });
   });
 
-  it("{ok:false,error}（坏 CSV）原样透传", async () => {
+  it("{ok:false,error} 已知码原样透传（含可选 detail）", async () => {
     resolveWith({
       ok: false,
-      error: "bad.csv: CSV parse error at line 3: empty lemma",
+      error: "import-failed",
+      detail: "bad.csv: CSV parse error at line 3: empty lemma",
     });
 
     await expect(
       chromeSwChannel.importCsv("garbage", "bad.csv"),
     ).resolves.toEqual({
       ok: false,
-      error: "bad.csv: CSV parse error at line 3: empty lemma",
+      error: "import-failed",
+      detail: "bad.csv: CSV parse error at line 3: empty lemma",
     });
   });
 
-  it("畸形应答 / sendMessage 抛错归一为 {ok:false,import-unavailable}", async () => {
+  it("未知错误码 / 畸形应答 / sendMessage 抛错归一为 {ok:false,import-unavailable}", async () => {
+    resolveWith({ ok: false, error: "boom" });
+    await expect(
+      chromeSwChannel.importCsv("lemma,flags\n", "a.csv"),
+    ).resolves.toEqual({ ok: false, error: "import-unavailable" });
+
     resolveWith({ total: "x" });
     await expect(
       chromeSwChannel.importCsv("lemma,flags\n", "a.csv"),
@@ -273,11 +284,17 @@ describe("chromeSwChannel.uploadFile（原 uploadFile 语义迁移）", () => {
       .resolves.toEqual({ ok: false, error: "upload-unavailable" });
   });
 
-  it("{ok:false,error} 原样透传；畸形应答 / 抛错归一为 upload-unavailable", async () => {
-    resolveWith({ ok: false, error: "a.exe: 仅支持纯文本" });
+  it("{ok:false,error} 已知码原样透传；未知码 / 畸形应答 / 抛错归一为 upload-unavailable", async () => {
+    // 非法后缀（detail = 首个非法文件名，架构审查 C 新协议）
+    resolveWith({ ok: false, error: "upload-bad-suffix", detail: "a.exe" });
     await expect(
       chromeSwChannel.uploadFile([{ name: "a.exe", text: "x" }]),
-    ).resolves.toEqual({ ok: false, error: "a.exe: 仅支持纯文本" });
+    ).resolves.toEqual({ ok: false, error: "upload-bad-suffix", detail: "a.exe" });
+
+    resolveWith({ ok: false, error: "upload-failed" });
+    await expect(
+      chromeSwChannel.uploadFile([{ name: "a.txt", text: "x" }]),
+    ).resolves.toEqual({ ok: false, error: "upload-failed" });
 
     resolveWith("garbage");
     await expect(
@@ -349,11 +366,17 @@ describe("chromeSwChannel.confirmCollected（原 confirmCollected 语义迁移�
     expect(sendMessage).toHaveBeenCalledWith({ type: CONFIRM_COLLECTED });
   });
 
-  it("{ok:false,error}（无待确认批次 / 合并失败）原样透传", async () => {
+  it("{ok:false,error} 已知码原样透传；未知码归一为 confirm-unavailable", async () => {
     resolveWith({ ok: false, error: "no-pending-batch" });
     await expect(chromeSwChannel.confirmCollected()).resolves.toEqual({
       ok: false,
       error: "no-pending-batch",
+    });
+
+    resolveWith({ ok: false, error: "boom" });
+    await expect(chromeSwChannel.confirmCollected()).resolves.toEqual({
+      ok: false,
+      error: "confirm-unavailable",
     });
   });
 
@@ -380,6 +403,21 @@ describe("chromeSwChannel.discardCollected（原 discardCollected 语义迁移�
 
     rejectWith(new Error("Could not establish connection"));
     await expect(chromeSwChannel.discardCollected()).resolves.toBeUndefined();
+  });
+});
+
+describe("chromeSwChannel.triggerPush（B2：登录恢复轮显式触发）", () => {
+  it("发 TRIGGER_PUSH，应答被丢弃（resolve void）", async () => {
+    resolveWith(undefined);
+
+    await expect(chromeSwChannel.triggerPush()).resolves.toBeUndefined();
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(sendMessage).toHaveBeenCalledWith({ type: "TRIGGER_PUSH" });
+  });
+
+  it("sendMessage 抛错静默吞掉（boot fire-and-forget，不阻塞登录态渲染）", async () => {
+    rejectWith(new Error("Could not establish connection"));
+    await expect(chromeSwChannel.triggerPush()).resolves.toBeUndefined();
   });
 });
 
