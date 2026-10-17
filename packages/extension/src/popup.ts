@@ -21,6 +21,11 @@
  * （issue #41 v1.1-T4：画布成为唯一上传入口，删除「上传文件」按钮）。
  * 画布粘贴（issue #42 v1.1-T5）：第三种输入手势——粘贴文件与拖放同管线
  * （UPLOAD_FILE），粘贴文本直进提取管线（UPLOAD_TEXT，无文件名/后缀概念）。
+ * 上传编排状态机（防重入同步前置 / 覆盖闸门 / 覆盖确认条）收在
+ * lib/upload-coordinator.ts（issue #54）：手势监听器只做同步摘取原料 +
+ * dispatch，状态机转换单测钉死。
+ * 上传侧人类可读格式化（字节换算 / 收录摘要）与导出文件名收在
+ * lib/upload-format.ts、lib/export-file-name.ts（纯函数，单测钉死）。
  *
  * 词库读写 + HTTP 调用 全部发生在 service worker；popup 不直连 IndexedDB、不发 HTTP。
  *
@@ -38,16 +43,13 @@
 // 版本号走 version 子路径：barrel 入口首行 import compromise（~362 kB），
 // popup 只取 CORE_VERSION 不能让 NLP 库进 bundle（popup-bundle.test 守护）
 import { CORE_VERSION } from "@word-radar/core/version";
-import {
-  chromeTabsGateway,
-  openBbdcHome,
-  requestCollection,
-} from "./lib/active-tab.js";
-import { createConfirmCard } from "./lib/confirm-card.js";
+import { chromeTabsGateway, openBbdcHome, requestCollection } from "./lib/active-tab.js";
+import { createConfirmCard, type ConfirmCardSnapshot } from "./lib/confirm-card.js";
 import { isRevealOpen, setRevealOpen } from "./lib/reveal.js";
 import { chromeSwChannel, type BatchOutcome } from "./lib/sw-channel.js";
 import { browserCsvFileGateway } from "./lib/csv-file.js";
-import { defaultErrorLogStorage, formatErrorLog, readErrorLog } from "./lib/error-log.js";
+import { exportFileName } from "./lib/export-file-name.js";
+import { formatErrorLog, readErrorLog } from "./lib/error-log.js";
 import {
   getIntakeFilterSettings,
   setIntakeFilterSetting,
@@ -57,10 +59,15 @@ import {
   collectDroppedFiles,
   collectFilesFromHandles,
   filterUploadFiles,
-  NO_SUFFIX,
 } from "./lib/drop-files.js";
 import { UPLOAD_LIMITS } from "./lib/messages.js";
-import { isStatusLineVisible } from "./lib/status-visibility.js";
+import { isStatusLineVisible, retryButtonState } from "./lib/status-visibility.js";
+import {
+  formatUploadBytes,
+  renderUploadSummary,
+  type UploadSummaryTexts,
+} from "./lib/upload-format.js";
+import { createUploadCoordinator } from "./lib/upload-coordinator.js";
 import { consumeOpenReason, chromeOpenReasonSession } from "./lib/open-reason.js";
 import type { PushStatus } from "./lib/messages.js";
 import { applyStaticI18n, t, t1, t3, t4 } from "./lib/i18n.js";
@@ -273,25 +280,16 @@ function resetPushProgress(): void {
  * - lastPoolPending：词库待推池计数（renderCounts 写入；null=尚未到达）
  * 两路异步渲染，任一路到达都经 updateRetryVisibility 重评（晚到的一方
  * 触发收敛），避免「轮次渲染早于计数到达」的状态驻留。
+ * 判定规则本体在 lib/status-visibility.ts 的 retryButtonState（可单测）。
  */
 let lastPushStatus: PushStatus | null = null;
 let lastPoolPending: number | null = null;
 
-/**
- * Retry 可见性：判定源是【词库待推池】而非 SW 轮次快照——Retry 的动作语义
- * 就是「把词库待推池再推一轮」，池空即无可重试（含全部成功的 completed 轮
- * 与空轮，用户报「Push completed 0 失败 0 待推」时按钮仍渲染、还撑出滚动条）。
- * 池里有词则一律显示（completed 后失败保留词/真网 401 逃逸词的兜底入口，
- * e2e badge 用例靠它；PushStatus.total 是本轮快照量、看不到池，不能用）。
- * counts 未到达（null）时保守按 total>0 显示（避免 boot 闪隐）；
- * running 恒显示（禁用）。
- */
 function updateRetryVisibility(status: PushStatus | null): void {
   if (!retryPushButton || !status) return;
-  const poolHasWords =
-    lastPoolPending === null ? status.total > 0 : lastPoolPending > 0;
-  retryPushButton.hidden = status.phase !== "running" && !poolHasWords;
-  retryPushButton.disabled = status.phase === "running";
+  const state = retryButtonState(status, lastPoolPending);
+  retryPushButton.hidden = state.hidden;
+  retryPushButton.disabled = state.disabled;
 }
 
 function renderPushStatus(status: PushStatus): void {
@@ -348,7 +346,7 @@ function renderSyncStatus(text: string): void {
   renderStatusLine(syncStatusEl, text);
 }
 
-/** 导出文件名：word-radar-YYYYMMDD-HHmm.csv（本地时区）。 */
+/** 导出文件名：word-radar-YYYYMMDD-HHmm.csv（本地时区；规则在 lib/export-file-name.ts）。 */
 function csvExportFileName(now: Date = new Date()): string {
   return exportFileName("csv", now);
 }
@@ -356,14 +354,6 @@ function csvExportFileName(now: Date = new Date()): string {
 /** 导出日志文件名：word-radar-YYYYMMDD-HHmm.log（本地时区，issue #25）。 */
 function logExportFileName(now: Date = new Date()): string {
   return exportFileName("log", now);
-}
-
-function exportFileName(extension: string, now: Date): string {
-  const pad = (value: number): string => String(value).padStart(2, "0");
-  return (
-    `word-radar-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}` +
-    `-${pad(now.getHours())}${pad(now.getMinutes())}.${extension}`
-  );
 }
 
 /** T11 导出：向 SW 要 CSV 文本，交给文件网关触发浏览器下载。 */
@@ -391,7 +381,8 @@ async function exportLog(): Promise<void> {
   if (exportLogButton) exportLogButton.disabled = true;
   renderSyncStatus(t("exporting"));
   try {
-    const records = await readErrorLog(defaultErrorLogStorage());
+    // 直读 storage.local 收在 error-log 模块的默认网关（popup 不再自取 storage）
+    const records = await readErrorLog();
     if (records.length === 0) {
       renderSyncStatus(t("noErrorLogs"));
       return;
@@ -417,13 +408,13 @@ async function importCsvFromFile(): Promise<void> {
   renderSyncStatus(t1("importingFile", picked.name));
   try {
     const outcome = await chromeSwChannel.importCsv(picked.text, picked.name);
-    if (outcome.ok) {
-      // 批次已驻留 SW 内存：展示确认页（措辞用「导入」，计数语义与采集一致）
-      confirmCard.render({ sourceKey: "sourceImport", total: outcome.total, newCount: outcome.newCount });
-      renderSyncStatus(t1("importParsedPending", picked.name));
-    } else {
-      renderStatusLine(syncStatusEl, t1("importFailed", outcome.error), "error");
-    }
+    // 批次已驻留 SW 内存：展示确认页（措辞用「导入」，计数语义与采集一致；
+    // 收拢在 renderBatchOutcome）
+    renderBatchOutcome(outcome, "sourceImport", {
+      errorLine: (error) =>
+        renderStatusLine(syncStatusEl, t1("importFailed", error), "error"),
+    });
+    if (outcome.ok) renderSyncStatus(t1("importParsedPending", picked.name));
   } finally {
     if (importCsvButton) importCsvButton.disabled = false;
   }
@@ -431,8 +422,10 @@ async function importCsvFromFile(): Promise<void> {
 
 
 /**
- * 上传采集（issue #24；#38 改多文件；#41 v1.1-T4 画布化；code-review 返工）：
- * 三种输入手势（画布点击 / 拖放 / 粘贴文件）统一汇入同一条闸门管线：
+ * 上传采集（issue #24；#38 改多文件；#41 v1.1-T4 画布化；#54 编排状态机
+ * module 化）：五种输入手势（画布点击 / Enter、拖放、粘贴文件 / 文本、
+ * 选目录）以「已摘取的原料」统一 dispatch 进 upload-coordinator（防重入
+ * 同步前置 → 覆盖闸门 → 管线），文件类原料在此汇入同一条闸门管线：
  * File[] → filterUploadFiles（白名单过滤 + 双上限整批校验）→ 摘要反馈
  * → readUploadFiles（读取 + html/xml 预处理）→ SW 合并提取（整批 =
  * 一次采集）→ 驻留待确认批次 → 确认卡。点击路径不再绕过白名单/双上限。
@@ -474,140 +467,104 @@ const confirmCard = createConfirmCard(
   },
 );
 
-// 上传进行中防重入（issue #41）：期间忽略画布新的点击/拖放输入。
-// 覆盖确认条可见期间同样置 true（防并发新输入），关闭时复位。
-let isUploading = false;
-
 /**
- * 上传前的覆盖闸门（决议 A5；code-review P1 改 requestOverwriteGate 一次
- * 返回两值，消掉「gate 放行后、收卡前取值」的隐式时序陷阱）：
- * - 无驻留批（SW 真相 source=null）：放行；
- * - upload 驻留批：静默替换，replacing=true（确认卡内提示「已替换」）；
- * - collect/import 驻留批：allowed=false → 弹内联确认条。
- * 判定依据从 popup 影子记账（popup 重开即失忆的本地记忆）改为查询
- * SW 驻留真相（getBatchState，issue #54 Wave D）：popup 重开后对 collect/
- * import 驻留批不再失忆，被新上传静默替换的豁口关闭（决议 A5 语义补全）。
+ * 批次 outcome 的公共尾段（issue #54 任务 E 收拢）：collect /
+ * importCsvFromFile / runUploadBatch 三处的「outcome.ok ? 确认卡渲染 :
+ * 错误状态行」合成一份。保留真实差异：meta（上传路径的替换提示 · 收录
+ * 摘要）、errorLine（各路径文案与目标状态行不同）、onFailure（upload 失败
+ * 先 restoreFromSnapshot 恢复被收起的确认卡——SW 整批拒绝时旧批次仍驻留
+ * 内存，不恢复就成孤儿（code-review #22）；collect/import 失败时确认卡本
+ * 就开着，无恢复动作，缺省即无）。成功侧的后续状态行（pendingConfirm /
+ * importParsedPending）留在各调用点。
  */
-async function requestOverwriteGate(): Promise<{ allowed: boolean; replacing: boolean }> {
-  const source = await chromeSwChannel.getBatchState();
-  if (source === null) return { allowed: true, replacing: false };
-  if (source === "upload") return { allowed: true, replacing: true };
-  return { allowed: false, replacing: false };
+function renderBatchOutcome(
+  outcome: BatchOutcome,
+  sourceKey: ConfirmCardSnapshot["sourceKey"],
+  opts: {
+    /** 卡内 meta（上传路径：替换提示与收录摘要以「·」并置）。 */
+    meta?: string;
+    /** 失败侧错误状态行。 */
+    errorLine(error: string): void;
+    /** 失败侧前置动作（upload：恢复确认卡）。 */
+    onFailure?: () => void;
+  },
+): void {
+  if (outcome.ok) {
+    // 批次已驻留 SW 内存：确认卡即成功反馈
+    confirmCard.render({
+      sourceKey,
+      total: outcome.total,
+      newCount: outcome.newCount,
+      meta: opts.meta,
+      filteredCount: outcome.filteredCount,
+    });
+  } else {
+    opts.onFailure?.();
+    opts.errorLine(outcome.error);
+  }
 }
 
-// ── 覆盖确认条（code-review P0）：window.confirm 的内联替代 ──────────────
-
-/** 待上传上下文：覆盖确认通过后要继续执行的作业（闭包捕获本次输入）。 */
-let pendingOverwriteJob: (() => Promise<void>) | null = null;
-
-/** 显示确认条并暂存作业：期间 isUploading=true 挡新输入；accept 按钮落焦。 */
-function showOverwriteAsk(job: () => Promise<void>): void {
-  pendingOverwriteJob = job;
-  isUploading = true;
-  if (overwriteAskEl) overwriteAskEl.hidden = false;
-  overwriteAcceptButton?.focus();
-}
-
-/** 关闭确认条并丢弃暂存作业（dismiss / Esc / 上传收尾共用），复位 isUploading。 */
-function hideOverwriteAsk(): void {
-  const hadFocus = overwriteAskEl?.contains(document.activeElement) ?? false;
-  pendingOverwriteJob = null;
-  if (overwriteAskEl) overwriteAskEl.hidden = true;
-  isUploading = false; // 复位防重入：accept 路径不经此函数（自行保持 true 到作业收尾）
-  if (hadFocus) uploadCanvas?.focus(); // 焦点回收：回到上传入口（同确认卡收起先例）
-}
+// ── 上传编排状态机（issue #54）：三态生命周期收进 lib/upload-coordinator.ts ──
+// 五手势入口（画布点击 / Enter、拖放、粘贴文件 / 文本、选目录）统一
+// dispatch「已摘取的原料」；防重入同步前置（TOCTOU，50613bc）、覆盖闸门
+// （决议 A5 / Wave D 查 SW 驻留真相：无驻留批放行、upload 批静默替换、
+// collect/import 批拦下弹内联确认条）、确认条 accept / dismiss / Esc 语义
+// 全部归 coordinator（单测钉死）；上传管线本体（白名单 / 双上限 / 读取 /
+// SW 合并）与反馈留在 popup。dragDepth 拖放高亮计数是纯视图状态，留在画布
+// 监听器。
+const uploadCoordinator = createUploadCoordinator(
+  {
+    overwriteAsk: overwriteAskEl,
+    acceptButton: overwriteAcceptButton,
+    focusReturnTarget: uploadCanvas,
+  },
+  {
+    resolveGateSource: () => chromeSwChannel.getBatchState(),
+    processFiles: processUploadFiles,
+    processText: (text, replacing) =>
+      // 文本通道（issue #42 决议 A3）：与文件通道共用 runUploadBatch 尾段
+      //（code-review #20）——批次驻留与来源都在 SW（pendingBatch module），
+      //后续覆盖判定查真相（getBatchState），与拖放/点选一致
+      runUploadBatch(
+        () => chromeSwChannel.uploadText(text),
+        t("uploadCollectingPasted"),
+        { replaced: replacing, summary: null },
+      ),
+    onUnexpectedError: () =>
+      renderStatusLine(statusEl, t("uploadUnexpectedError"), "error"),
+  },
+);
 
 overwriteAcceptButton?.addEventListener("click", () => {
-  const job = pendingOverwriteJob;
-  if (!job) return;
-  // 收条但不复位 isUploading：上传仍在进行，作业的 withUploadGuard finally 复位
-  pendingOverwriteJob = null;
-  if (overwriteAskEl) overwriteAskEl.hidden = true;
-  void job();
+  uploadCoordinator.acceptPending();
 });
 
 overwriteDismissButton?.addEventListener("click", () => {
-  hideOverwriteAsk(); // 丢弃本次输入：什么都不发生
+  uploadCoordinator.dismissPending(); // 丢弃本次输入：什么都不发生
 });
 
 // Esc 丢弃（同确认卡 Esc=取消的先例）：accept 落焦时 Esc 落到本监听器
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && overwriteAskEl && !overwriteAskEl.hidden) {
     event.preventDefault();
-    hideOverwriteAsk();
+    uploadCoordinator.dismissPending();
   }
 });
 
-/**
- * 上传作业包装：isUploading 防重入置位 + 三入口统一顶层兜底（code-review
- * P1：意外异常不再变成 void 调用的 unhandled rejection、用户零反馈）+
- * 收尾一律复位确认条（上传开始后确认条必须隐藏；暂存作业被异常打断时
- * 一并复位）。
- */
-function withUploadGuard(job: () => Promise<void>): () => Promise<void> {
-  return async () => {
-    isUploading = true;
-    try {
-      await job();
-    } catch {
-      renderStatusLine(statusEl, t("uploadUnexpectedError"), "error");
-    } finally {
-      hideOverwriteAsk();
-      isUploading = false;
-    }
-  };
-}
-
-/**
- * 上传入口统一分流（三入口共用）：isUploading 防重入 → 覆盖闸门 →
- * - 放行：立即执行作业（withUploadGuard 包裹）；
- * - collect/import 驻留批：不执行上传，暂存作业并显示内联确认条。
- * replacing 在闸门判定时一并取值注入作业（accept 路径恒 false——需要确认
- * 的必然是 collect/import 驻留批，不存在「替换上传批」的确认形态）。
- *
- * 防重入必须同步前置（#54 code-review TOCTOU）：闸门改查 SW 真相后判定
- * 是 async 往返，若先 await 再置位，往返窗口内的快速二次输入仍见
- * isUploading=false 双双放行（旧影子记账同步判定无此窗口）。置位后各路径
- * 自行归位：放行/accept 路径由 withUploadGuard 的 finally 复位，确认条
- * 待决路径由 hideOverwriteAsk（dismiss/Esc/收尾）复位。
- */
-async function dispatchUpload(
-  job: (replacing: boolean) => Promise<void>,
-): Promise<void> {
-  if (isUploading) return; // 上传进行中 / 确认条待决：防重入
-  isUploading = true;
-  // gate 查询恒 resolve（getBatchState 畸形/抛错降级 null=放行）；防御性
-  // catch 兜底，保证任何异常路径都不会把 isUploading 卡死在 true
-  const gate = await requestOverwriteGate().catch(() => null);
-  const decision = gate ?? { allowed: true, replacing: false };
-  if (!decision.allowed) {
-    showOverwriteAsk(withUploadGuard(() => job(false)));
-    return;
-  }
-  await withUploadGuard(() => job(decision.replacing))();
-}
-
-/**
- * 收录摘要（决议 A6）：只报后缀类别（去重排序，不展开文件名）。
- * M>0 → 「已收录 N 个文件，忽略 M 个（.x .y）」；M=0 → 「已收录 N 个文件」。
- */
-function renderUploadSummary(
-  acceptedCount: number,
-  ignoredCount: number,
-  ignoredSuffixes: readonly string[],
-): string {
-  if (ignoredCount === 0) return t1("uploadSummaryFiles", acceptedCount);
-  const categories = ignoredSuffixes
-    .map((suffix) => (suffix === NO_SUFFIX ? t("uploadIgnoredNoSuffix") : `.${suffix}`))
-    .join(" ");
-  return t3("uploadSummaryIgnored", acceptedCount, ignoredCount, categories);
-}
+/** 收录摘要的 i18n 适配层：文案规则在 lib/upload-format.ts（texts 注入，同 confirm-card 先例）。 */
+const uploadSummaryTexts: UploadSummaryTexts = {
+  files: (acceptedCount) => t1("uploadSummaryFiles", acceptedCount),
+  ignoredNoSuffix: () => t("uploadIgnoredNoSuffix"),
+  ignored: (acceptedCount, ignoredCount, categories) =>
+    t3("uploadSummaryIgnored", acceptedCount, ignoredCount, categories),
+};
 
 /**
  * 上传批的公共尾段（code-review #20 参数化：文件通道与粘贴文本通道共用一
  * 份成功/失败尾部）：收卡 → 进行中状态行 → send() 发送 → 成功出确认卡
  * （替换提示 / 收录摘要挂卡内 meta——状态行 info 态在卡片展开期间被 D 互斥
- * 隐藏，两段都在时以「·」并置）/ 失败恢复确认卡 + 错误状态行。
+ * 隐藏，两段都在时以「·」并置）/ 失败恢复确认卡 + 错误状态行（收拢在
+ * renderBatchOutcome）。
  */
 async function runUploadBatch(
   send: () => Promise<BatchOutcome>,
@@ -617,47 +574,29 @@ async function runUploadBatch(
   confirmCard.hide();
   renderStatusLine(statusEl, collectingStatus);
   const outcome = await send();
-  if (outcome.ok) {
-    // 批次已驻留 SW 内存：确认卡即成功反馈（措辞用「上传采集」）
-    const notes = [meta.replaced ? t("uploadReplacedBatch") : null, meta.summary]
-      .filter(Boolean)
-      .join(" · ");
-    confirmCard.render({
-      sourceKey: "sourceUpload",
-      total: outcome.total,
-      newCount: outcome.newCount,
-      meta: notes || undefined,
-      filteredCount: outcome.filteredCount,
-    });
-  } else {
-    // 失败恢复确认卡（code-review #22）：开头收卡已把卡片撤下，
-    // 而 SW 整批拒绝时旧 pendingBatch 仍驻留内存——不恢复就成孤儿（无法确认/
-    // 取消、badge "?" 常驻）。用快照重渲染恢复是正确语义；若失败源于
-    // sendMessage 断连（批次实际已丢），恢复后的确认会得到 SW 的明确错误
+  renderBatchOutcome(outcome, "sourceUpload", {
+    meta:
+      [meta.replaced ? t("uploadReplacedBatch") : null, meta.summary]
+        .filter(Boolean)
+        .join(" · ") || undefined,
+    // 失败恢复确认卡（code-review #22）：开头收卡已把卡片撤下，而 SW 整批
+    // 拒绝时旧 pendingBatch 仍驻留内存——不恢复就成孤儿（无法确认/取消、
+    // badge "?" 常驻）。用快照重渲染恢复是正确语义；若失败源于 sendMessage
+    // 断连（批次实际已丢），恢复后的确认会得到 SW 的明确错误
     //（no-pending-batch），可接受边界。
-    confirmCard.restoreFromSnapshot();
-    renderStatusLine(statusEl, t1("uploadFailed", outcome.error), "error");
-  }
+    onFailure: () => confirmCard.restoreFromSnapshot(),
+    errorLine: (error) =>
+      renderStatusLine(statusEl, t1("uploadFailed", error), "error"),
+  });
 }
 
 /**
  * File[] 闸门管线（三入口统一，issue #41 决议 A6/A7）：白名单过滤 + 双上限
  * 整批校验（超限 = 整批拒绝 + 明确反馈，绝不静默截断）+ 摘要 + accepted=0
  * 早退 + 读取 → runUploadBatch。点击 / 拖放 / 粘贴文件在此汇合，语义完全一致。
+ * （formatUploadBytes / renderUploadSummary 收在 lib/upload-format.ts。）
  */
-/**
- * 上传批量的人类可读字节（sweeper #27）：Math.ceil 换算会把 201 字节报成
- * 「1 MB」，误导用户以为触发的是体积上限——小批量按 B / KB 如实呈现；
- * 一位小数去尾零（1.0 KB → 1 KB）。上限常量本身是整 MB，展示侧仍写「20 MB」。
- */
-function formatUploadBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  const trim = (value: string): string => value.replace(/\.0$/, "");
-  if (bytes < 1024 * 1024) return `${trim((bytes / 1024).toFixed(1))} KB`;
-  return `${trim((bytes / (1024 * 1024)).toFixed(1))} MB`;
-}
-
-async function processUploadFiles(files: File[], replacing: boolean): Promise<void> {
+async function processUploadFiles(files: readonly File[], replacing: boolean): Promise<void> {
   const gate = filterUploadFiles(files, UPLOAD_LIMITS);
   if (gate.limitError) {
     // 整批拒绝：上限（常量，整 MB）与本批量（sweeper #27：B/KB/MB 如实换算）
@@ -678,6 +617,7 @@ async function processUploadFiles(files: File[], replacing: boolean): Promise<vo
     gate.accepted.length,
     files.length - gate.accepted.length,
     gate.ignoredSuffixes,
+    uploadSummaryTexts,
   );
   if (gate.accepted.length === 0) {
     // 过滤后一无所剩：只报摘要，不发消息、不出确认卡（三入口同语义）
@@ -701,68 +641,27 @@ async function processUploadFiles(files: File[], replacing: boolean): Promise<vo
   );
 }
 
-/** 画布点击（或 Enter/Space）作业：多选选择器 → 与拖放同一条闸门管线。 */
-async function performUploadFromCanvas(replacing: boolean): Promise<void> {
-  const picked = await browserCsvFileGateway.pickUploadFiles();
-  if (!picked) return; // 用户取消：静默
-  await processUploadFiles(picked, replacing);
-}
-
 /**
- * 画布「选择文件夹」作业（bug A 定稿）：<input type=file> 天生不能选目录，
+ * 画布「选择文件夹」原料（bug A 定稿）：<input type=file> 天生不能选目录，
  * 文件夹点选走 File System Access 的 showDirectoryPicker（Chromium-only，
- * minimum_chrome_version 127 恒有）→ collectFilesFromHandles 递归 → 与点击/
- * 拖放/粘贴完全同一条闸门管线。用户取消（AbortError）静默返回（与点击路径
- * 取消语义一致）；空目录收集为 0 也静默（同拖放 0 文件语义）。
+ * minimum_chrome_version 127 恒有）→ collectFilesFromHandles 递归出 File[]。
+ * 用户取消（AbortError）/ 入口缺失防御 / 空目录收集为 0 都 resolve null
+ * （静默，与点击取消 / 拖放 0 文件语义一致）；其余读取错误向上抛，交
+ * coordinator 的顶层兜底出明确反馈。
  */
-async function performUploadFromDirectory(replacing: boolean): Promise<void> {
+async function pickUploadDirectory(): Promise<readonly File[] | null> {
   let handle: FileSystemDirectoryHandle;
   try {
     const pick = window.showDirectoryPicker;
-    if (typeof pick !== "function") return; // 防御：入口按钮已在 boot 隐藏，此处兜底
+    if (typeof pick !== "function") return null; // 防御：入口按钮已在 boot 隐藏，此处兜底
     handle = await pick({ mode: "read" });
   } catch (error) {
-    // 用户取消是正常流：AbortError 静默；其余错误交 withUploadGuard 出明确反馈
-    if ((error as DOMException)?.name === "AbortError") return;
+    // 用户取消是正常流：AbortError 静默；其余错误交 coordinator 顶层兜底
+    if ((error as DOMException)?.name === "AbortError") return null;
     throw error;
   }
   const files = await collectFilesFromHandles([handle]);
-  if (files.length === 0) return; // 空目录 / 全熔断：静默
-  await processUploadFiles(files, replacing);
-}
-
-/** 画布拖放作业：collectDroppedFiles 已在监听器内同步起链，这里续其后段。 */
-async function performUploadFromDrop(
-  filesPromise: Promise<File[]>,
-  replacing: boolean,
-): Promise<void> {
-  const files = await filesPromise;
-  if (files.length === 0) return; // 拖入的既无文件也无 entry：静默
-  await processUploadFiles(files, replacing);
-}
-
-/**
- * 画布粘贴作业（issue #42 v1.1-T5 决议 A3/A4）：
- * - 文件通道：与拖放同一条闸门管线（白名单过滤 + 计数摘要 + 双上限）；
- * - 文本通道：无文件名/后缀概念、不过白名单，经 UPLOAD_TEXT 直进 SW 文本
- *   提取管线（确认卡措辞仍是「上传采集」）。
- */
-async function performUploadFromPaste(
-  snapshot: { files: File[]; text: string },
-  replacing: boolean,
-): Promise<void> {
-  if (snapshot.files.length > 0) {
-    await processUploadFiles(snapshot.files, replacing);
-    return;
-  }
-  // 文本通道（决议 A3）：与文件通道共用 runUploadBatch 尾段（code-review
-  // #20）——批次驻留与来源都在 SW（pendingBatch module）；
-  // 后续覆盖判定查真相（getBatchState），与拖放/点选一致
-  await runUploadBatch(
-    () => chromeSwChannel.uploadText(snapshot.text),
-    t("uploadCollectingPasted"),
-    { replaced: replacing, summary: null },
-  );
+  return files.length === 0 ? null : files; // 空目录 / 全熔断：静默
 }
 
 async function refreshCounts(): Promise<void> {
@@ -795,25 +694,20 @@ async function checkLogin(): Promise<void> {
 async function collect(): Promise<void> {
   // 挂起的上传覆盖确认 = 隐式取消（sweeper #24）：新采集会替换 SW 驻留批并
   // 重渲卡片——确认条若继续挂起，用户稍后点「继续上传」覆盖的将是他未同意
-  // 丢弃的新 collect 批。收条丢弃暂存任务；对新批的覆盖询问由下次输入重新触发。
-  if (pendingOverwriteJob) hideOverwriteAsk();
+  // 丢弃的新 collect 批。收条丢弃暂存原料；对新批的覆盖询问由下次输入重新触发。
+  if (uploadCoordinator.hasPendingAsk()) uploadCoordinator.dismissPending();
   renderStatusLine(statusEl, t("statusCollecting"));
   if (collectButton) collectButton.disabled = true;
   confirmCard.hide();
   resetPushProgress(); // F：新采集周期收束上一轮的完成定格
   try {
     const outcome = await requestCollection(chromeTabsGateway);
+    renderBatchOutcome(outcome, "sourceCollect", {
+      errorLine: (error) => renderStatusLine(statusEl, error, "error"),
+    });
     if (outcome.ok) {
       // 确认闸门：采集结果只在 SW 内存（待确认批次），此处仅展示预览
-      confirmCard.render({
-        sourceKey: "sourceCollect",
-        total: outcome.total,
-        newCount: outcome.newCount,
-        filteredCount: outcome.filteredCount,
-      });
       renderStatusLine(statusEl, t("pendingConfirm"));
-    } else {
-      renderStatusLine(statusEl, outcome.error, "error");
     }
   } finally {
     if (collectButton) collectButton.disabled = false;
@@ -901,19 +795,27 @@ importCsvButton?.addEventListener("click", () => {
 if (uploadCanvas) {
   uploadCanvas.setAttribute("aria-label", t("uploadCanvasHint"));
 
+  // 画布点击 / Enter/Space 键盘激活：原料尚未就绪（picker 在闸门放行后才
+  // 打开），以 picker 形态 dispatch——取消（null）由 coordinator 静默处理。
   uploadCanvas.addEventListener("click", () => {
-    void dispatchUpload((replacing) => performUploadFromCanvas(replacing));
+    uploadCoordinator.dispatch({
+      kind: "picker",
+      open: () => browserCsvFileGateway.pickUploadFiles(),
+    });
   });
 
   uploadCanvas.addEventListener("keydown", (event) => {
     // 键盘事件源自画布内后代可交互元素（「选择文件夹」按钮）时直接放行：
     // preventDefault 会取消按钮的原生激活（合成 click 不再触发，目录路径
-    // 死掉），还会把 Enter/Space 劫持成 performUploadFromCanvas 的多选
-    // 【文件】选择器——按钮 click 上的 stopPropagation 只拦得住鼠标路径
+    // 死掉），还会把 Enter/Space 劫持成 picker 的多选【文件】选择器——
+    // 按钮 click 上的 stopPropagation 只拦得住鼠标路径
     if (event.target !== uploadCanvas) return;
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
-      void dispatchUpload((replacing) => performUploadFromCanvas(replacing));
+      uploadCoordinator.dispatch({
+        kind: "picker",
+        open: () => browserCsvFileGateway.pickUploadFiles(),
+      });
     }
   });
 
@@ -941,11 +843,12 @@ if (uploadCanvas) {
     setDragging(false);
     if (!event.dataTransfer) return;
     // webkitGetAsEntry / dataTransfer.files 必须在监听器内同步摘取
-    //（collectDroppedFiles 首行同步快照）：先起收集 promise，再交给
-    // 覆盖闸门 / 确认条流程——确认条 accept 是后续事件，届时 drag data
+    //（collectDroppedFiles 首行同步快照）：先起收集 promise，再以 drop
+    // 形态交给 coordinator——防重入与覆盖闸门都在 coordinator，promise
+    // 传入、await 放闸门之后；确认条 accept 是后续事件，届时 drag data
     // store 已释放，不能再等 accept 后才读 dataTransfer。
     const filesPromise = collectDroppedFiles(event.dataTransfer);
-    void dispatchUpload((replacing) => performUploadFromDrop(filesPromise, replacing));
+    uploadCoordinator.dispatch({ kind: "drop", files: filesPromise });
   });
 
   // 粘贴（issue #42）：监听挂 document 级——工具栏图标直开的 popup 焦点停在
@@ -969,10 +872,15 @@ if (uploadCanvas) {
     };
     // 两者皆空：静默忽略（不进闸门，避免对空输入弹覆盖确认条）。
     // 粘贴目录技术不可行（OS 剪贴板不传目录内容）；文件夹不再靠拖放独占，
-    // 改走画布内「选择文件夹」按钮（performUploadFromDirectory），辅行只留
+    // 改走画布内「选择文件夹」按钮（pickUploadDirectory），辅行只留
     // 粘贴引导。
     if (snapshot.files.length === 0 && !snapshot.text) return;
-    void dispatchUpload((replacing) => performUploadFromPaste(snapshot, replacing));
+    // 文件 / 文本双通道分派：文件走白名单闸门管线，文本直进提取管线
+    uploadCoordinator.dispatch(
+      snapshot.files.length > 0
+        ? { kind: "files", files: snapshot.files }
+        : { kind: "text", text: snapshot.text },
+    );
   });
 }
 
@@ -997,7 +905,7 @@ if (uploadPickDirButton) {
       // 按钮在画布内：画布自身的 click 会开多选文件选择器，冒泡会连开
       // 两条选择器——必须在此截断
       event.stopPropagation();
-      void dispatchUpload((replacing) => performUploadFromDirectory(replacing));
+      uploadCoordinator.dispatch({ kind: "picker", open: pickUploadDirectory });
     });
   }
 }

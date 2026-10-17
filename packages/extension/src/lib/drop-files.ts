@@ -14,16 +14,7 @@
  * 注入 fake entry 树即可覆盖嵌套 / 分批 / 回退各路径（e2e 的合成 DataTransfer
  * 无法产生 webkitGetAsEntry，目录递归只能在此层测）。
  */
-import {
-  NO_SUFFIX,
-  suffixOf,
-  UPLOAD_LIMITS,
-  UPLOAD_TEXT_SUFFIXES,
-} from "./messages.js";
-
-// NO_SUFFIX 随 suffixOf 收在 messages.ts（popup 展示层与 SW 校验层共用），
-// 这里 re-export 维持既有消费方（popup.ts / drop-files.test.ts）的 import 路径。
-export { NO_SUFFIX };
+import { suffixOf, UPLOAD_LIMITS, UPLOAD_TEXT_SUFFIXES } from "./messages.js";
 
 /** readEntries 的回调形状（DOM 是回调式而非 Promise）。 */
 export type ReadEntriesCallback = (entries: EntryLike[]) => void;

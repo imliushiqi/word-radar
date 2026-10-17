@@ -16,13 +16,13 @@ import {
   collectFilesFromHandles,
   filterUploadFiles,
   MAX_TRAVERSE_FILES,
-  NO_SUFFIX,
   readAllEntries,
   type EntryLike,
   type GetEntries,
   type HandleLike,
   type ReadEntriesCallback,
 } from "../src/lib/drop-files.js";
+import { NO_SUFFIX } from "../src/lib/messages.js";
 
 /** 构造 fake File（jsdom 的 File/Blob 自带 size 元数据）。 */
 function fakeFile(name: string, content: string): File {
