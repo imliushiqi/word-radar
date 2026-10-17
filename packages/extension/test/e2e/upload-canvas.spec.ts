@@ -581,11 +581,28 @@ test("new collect implicitly cancels a pending overwrite ask (sweeper #24)", asy
   await expect(page.getByTestId("overwrite-ask")).toBeVisible();
 
   // 新采集意图 = 隐式取消挂起确认（sweeper #24）：确认条消失、卡片重渲为
-  // 新的 collect 批——否则挂起任务会在用户点「继续上传」时覆盖新批
+  // 新的 collect 批——否则挂起任务会在用户点「继续上传」时覆盖新批。
+  // 等待锚必须可区分：先给文章追加一个独有词,collect#2 的摘要数字会比
+  // collect#1 多一——否则同文本正则被旧卡瞬时满足,collect#2 响应迟到时
+  // （全量跑 SW 负载高）后续 cancel 收卡后会被迟到响应复活（取证:
+  // /tmp/word-radar-trace-sweeper24）,断言形同虚设。
+  const firstSummary =
+    (await page.getByTestId("confirm-summary").textContent()) ?? "";
+  const firstCounts = firstSummary.match(/共计采集 (\d+) 个单词，其中新词 (\d+) 个/);
+  await article.evaluate(() => {
+    // 必须追加进提取根内:collectPageText 按 article → main → body 优先级
+    // 选根,落在外层的词提取天然看不见(取证:12/12 恒定不变即此因)
+    const root = document.querySelector("article") ?? document.body;
+    const extra = document.createElement("p");
+    extra.textContent = "zephyr";
+    root.appendChild(extra);
+  });
   await page.getByTestId("collect").click();
   await expect(page.getByTestId("overwrite-ask")).toBeHidden();
   await expect(page.getByTestId("confirm-summary")).toHaveText(
-    /本次共计采集 \d+ 个单词，其中新词 \d+ 个/,
+    `本次共计采集 ${Number(firstCounts?.[1] ?? 0) + 1} 个单词，其中新词 ${
+      Number(firstCounts?.[2] ?? 0) + 1
+    } 个`,
     { timeout: 10_000 },
   );
 
