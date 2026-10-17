@@ -317,13 +317,17 @@ test("completed EMPTY round collapses retry-push and keeps popup scroll-free", a
   );
   await expect(page.getByTestId("push-succeeded")).toHaveText("0");
 
-  // 空轮：Retry 收起（无意义入口）+ popup 内容收进视口（不出滚动条）
+  // 空轮：Retry 收起（无意义入口）+ popup 内容收进视口（不出滚动条）。
+  // 先等确认卡 reveal 过渡完全收起——grid-rows 动画期间瞬时 scrollHeight
+  // 仍偏大,单次立即测量会假失败（与上文「成功 2」锚同理的瞬态竞态）;
+  // 滚动检查再带轮询兜底收尾态。
   await expect(page.getByTestId("retry-push")).toBeHidden();
-  expect(
-    await page.evaluate(
-      () => document.documentElement.scrollHeight <= window.innerHeight,
-    ),
-  ).toBe(true);
+  await expect(page.getByTestId("confirm-section")).toBeHidden();
+  await expect
+    .poll(() =>
+      page.evaluate(() => document.documentElement.scrollHeight <= window.innerHeight),
+    )
+    .toBe(true);
 
   await page.close();
 });
