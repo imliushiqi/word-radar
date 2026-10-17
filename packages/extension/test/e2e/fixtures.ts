@@ -63,13 +63,16 @@ export async function drainPendingPool(page: Page): Promise<void> {
     const phase = await page.getByTestId("push-status").getAttribute("data-phase");
     if (pending === 0 && phase !== "running") break;
     if (pending > 0 && phase !== "running") {
+      // 读取与点击之间池可能被 boot 恢复轮排空（B2 后恢复轮是应答后的独立
+      // 消息,准入晚于 boot 渲染）——按钮随池空合法隐藏（retryButtonState,
+      // 「全推完不显示 Retry」的产品语义）,无界点击会等到用例超时。带上界
+      // 点击,失败即进下一轮读取,池空自然退出。
       await page.waitForTimeout(1_500); // 穿补轮可观测窗口（issue #57，>FOLLOW_UP_DELAY_MS=1000）
       const phaseAfter = await page
         .getByTestId("push-status")
         .getAttribute("data-phase");
       if (phaseAfter === "running") continue; // 补轮在跑，回循环顶等它
-      const retry = page.getByTestId("retry-push");
-      if (await retry.isVisible()) await retry.click();
+      await page.getByTestId("retry-push").click({ timeout: 2_000 }).catch(() => undefined);
     }
     await page.reload();
     await page.waitForTimeout(3_000);
