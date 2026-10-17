@@ -346,6 +346,67 @@ describe("BbdcClient 工厂默认 fetch", () => {
     }
   });
 });
+describe("BbdcError retryable 决策（重试决策归位错误生产者）", () => {
+  it("BbdcAuthError 永不重试：HTTP kind retryable=false", () => {
+    expect(new BbdcAuthError("bbdc HTTP 401", { kind: "http", status: 401 }).retryable).toBe(false);
+    expect(new BbdcAuthError("bbdc HTTP 403", { kind: "http", status: 403 }).retryable).toBe(false);
+  });
+
+  it("BbdcAuthError check-login kind 永不重试：resultCode 落 4xx 区间与否都 false", () => {
+    // resultCode 401：旧 isAuthError 与 isFourHundredError 双命中 → false
+    expect(
+      new BbdcAuthError("check-login failed: result_code=401", { kind: "check-login", resultCode: 401 })
+        .retryable,
+    ).toBe(false);
+    // resultCode 20001：旧规则仅 isAuthError 命中（短路）→ 仍 false
+    expect(
+      new BbdcAuthError("check-login failed: result_code=20001", {
+        kind: "check-login",
+        resultCode: 20001,
+      }).retryable,
+    ).toBe(false);
+  });
+
+  it("BbdcApiError 按 resultCode ∈ [400,500) 判定：区间内 retryable=false", () => {
+    expect(new BbdcApiError("api boom", 400).retryable).toBe(false); // 下界含
+    expect(new BbdcApiError("api boom", 499).retryable).toBe(false); // 上界含
+  });
+
+  it("BbdcApiError resultCode 区间外 retryable=true（399/500/20000 旧行为可重试）", () => {
+    expect(new BbdcApiError("api boom", 399).retryable).toBe(true);
+    expect(new BbdcApiError("api boom", 500).retryable).toBe(true);
+    expect(new BbdcApiError("api boom", 20000).retryable).toBe(true);
+  });
+
+  it("BbdcHttpError 按 status ∈ [400,500) 判定：404/429 retryable=false（429 在区间内，旧行为不重试）", () => {
+    expect(new BbdcHttpError("bbdc HTTP 404", 404).retryable).toBe(false);
+    expect(new BbdcHttpError("bbdc HTTP 429", 429).retryable).toBe(false);
+  });
+
+  it("BbdcHttpError status 500 retryable=true（5xx 旧行为按退避重试）", () => {
+    expect(new BbdcHttpError("bbdc HTTP 500", 500).retryable).toBe(true);
+    expect(new BbdcHttpError("bbdc HTTP 502", 502).retryable).toBe(true);
+  });
+
+  it("端到端：HTTP 429 经 addWord 抛出的 BbdcHttpError 携带 retryable=false", async () => {
+    const { client } = makeClient(() => makeResponse(429, "too many"));
+
+    await expect(client.addWord("run", "v. 跑")).rejects.toMatchObject({
+      retryable: false,
+      status: 429,
+    });
+  });
+
+  it("端到端：HTTP 500 经 checkExisting 抛出的 BbdcHttpError 携带 retryable=true", async () => {
+    const { client } = makeClient(() => makeResponse(500, "boom"));
+
+    await expect(client.checkExisting("run")).rejects.toMatchObject({
+      retryable: true,
+      status: 500,
+    });
+  });
+});
+
 describe("BbdcClient 非 2xx HTTP 状态分流", () => {
   it("HTTP 404 抛 BbdcHttpError，携带 status=404", async () => {
     const { client } = makeClient(() => makeResponse(404, { result_code: 404 }));

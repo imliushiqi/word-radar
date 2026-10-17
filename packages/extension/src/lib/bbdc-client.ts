@@ -10,14 +10,31 @@
  * - 加词请求不手动设 Content-Type，让浏览器带 multipart boundary（spec 要求）。
  * - 鉴权失败（HTTP 401/403，或 check-login 的非 200）抛 `BbdcAuthError`；
  *   其他 result_code 失败抛 `BbdcApiError`；解析失败抛 `Error`。
+ * - 重试决策归位错误生产者：bbdc 错误类在构造时写死 `retryable`
+ *   （映射自推送编排器原 isAuthError/isFourHundredError 的探测语义），
+ *   消费方只读标记，不再自行探测 status/resultCode 区间。
  */
 import type { WordEntry } from "@word-radar/core";
 
 const BBDC_ORIGIN = "https://bbdc.cn";
 const LEXIS_ORIGIN = "https://langeasy.com.cn";
 
+/**
+ * bbdc 错误基类：`retryable` 由生产者在构造时定死，消费方（推送编排器）
+ * 据此决定是否退避重试——鉴权/4xx 类不重试，其余按编排器退避节奏重试。
+ */
+export class BbdcError extends Error {
+  readonly retryable: boolean;
+
+  constructor(message: string, retryable: boolean) {
+    super(message);
+    this.name = "BbdcError";
+    this.retryable = retryable;
+  }
+}
+
 /** 鉴权失败：HTTP 401/403 或 check-login 的非 200 result_code。 */
-export class BbdcAuthError extends Error {
+export class BbdcAuthError extends BbdcError {
   readonly kind: "http" | "check-login";
   readonly status?: number;
   readonly resultCode?: number;
@@ -28,7 +45,8 @@ export class BbdcAuthError extends Error {
       | { kind: "http"; status: number }
       | { kind: "check-login"; resultCode: number } = { kind: "http", status: 0 },
   ) {
-    super(message);
+    // 鉴权失败永不自动重试（原编排器 isAuthError 恒先于 4xx 区间判定短路）。
+    super(message, false);
     this.name = "BbdcAuthError";
     this.kind = details.kind;
     if (details.kind === "http") this.status = details.status;
@@ -37,10 +55,11 @@ export class BbdcAuthError extends Error {
 }
 
 /** API 业务失败：HTTP 200 但 result_code !== 200。 */
-export class BbdcApiError extends Error {
+export class BbdcApiError extends BbdcError {
   readonly resultCode: number;
   constructor(message: string, resultCode: number) {
-    super(message);
+    // 原编排器按 resultCode ∈ [400,500) 判 4xx 不重试，语义随类归位。
+    super(message, !isFourHundredRange(resultCode));
     this.name = "BbdcApiError";
     this.resultCode = resultCode;
   }
@@ -48,15 +67,22 @@ export class BbdcApiError extends Error {
 
 /**
  * HTTP 层失败：非 2xx 且非 401/403 的响应（如 404/429/500）。
- * 携带 `status`（HTTP 状态码），供推送编排器按 4xx 不重试分流。
+ * 携带 `status`（HTTP 状态码）；4xx 区间（含 429）`retryable=false`，
+ * 5xx 由推送编排器按退避节奏重试。
  */
-export class BbdcHttpError extends Error {
+export class BbdcHttpError extends BbdcError {
   readonly status: number;
   constructor(message: string, status: number) {
-    super(message);
+    // 原编排器按 status ∈ [400,500) 判 4xx 不重试，语义随类归位。
+    super(message, !isFourHundredRange(status));
     this.name = "BbdcHttpError";
     this.status = status;
   }
+}
+
+/** 4xx 区间（原编排器 isFourHundredError 的判定域原样归位）：落区即不自动重试。 */
+function isFourHundredRange(code: number): boolean {
+  return code >= 400 && code < 500;
 }
 
 export interface CheckLoginResult {

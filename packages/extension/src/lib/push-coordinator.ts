@@ -6,7 +6,7 @@
  * 下一次运行会重新读取。运行中的轮若收到新的 start 请求，轮正常完成（completed）
  * 后自动补一轮（issue #47），保证「确认即推送」的词不因 BUSY 去重被滞留。
  */
-import { BbdcAuthError, type BbdcClient } from "./bbdc-client.js";
+import { BbdcAuthError, BbdcError, type BbdcClient } from "./bbdc-client.js";
 import type { ErrorLogEvent } from "./error-log.js";
 import type { WordEntry } from "@word-radar/core";
 
@@ -156,20 +156,21 @@ export class PushCoordinator {
   private async run(): Promise<PushProgress> {
     this.update({ ...emptyProgress(), phase: "running" });
     try {
-      await this.request("checkLogin");
+      await this.request(() => this.client.checkLogin());
       const pending = await this.repository.listPending();
       this.update({ ...this.progress, total: pending.length, pending: pending.length });
       let processed = 0;
       for (const entry of pending) {
         this.update({ ...this.progress, current: entry.lemma });
         try {
-          const existing = await this.request("checkExisting", entry.lemma);
+          const existing = await this.request(() => this.client.checkExisting(entry.lemma));
           if (existing.exists) {
             await this.repository.markPushed([entry.lemma]);
             this.update({ ...this.progress, existing: this.progress.existing + 1 });
           } else {
-            const definition = await this.request("lookupDefinition", entry.lemma);
-            await this.request("addWord", entry.lemma, definition?.interpret ?? "");
+            const definition = await this.request(() => this.client.lookupDefinition(entry.lemma));
+            await this.request(() =>
+              this.client.addWord(entry.lemma, definition?.interpret ?? ""));
             await this.repository.markPushed([entry.lemma]);
             this.update({ ...this.progress, succeeded: this.progress.succeeded + 1 });
           }
@@ -214,20 +215,21 @@ export class PushCoordinator {
     }
   }
 
-  private async request<K extends keyof PushCoordinatorOptions["client"]>(
-    method: K,
-    ...args: Parameters<PushCoordinatorOptions["client"][K]>
-  ): Promise<Awaited<ReturnType<PushCoordinatorOptions["client"][K]>>> {
+  /**
+   * 单次客户端调用的重试壳：按 RETRY_DELAYS 前置退避；不可重试错误
+   * （生产者写死 retryable=false）与末次尝试直接冒泡。各调用点以箭头
+   * 显式包装客户端方法，保持类型完整、不做参数反射。
+   */
+  private async request<T>(op: () => Promise<T>): Promise<T> {
     let lastError: unknown;
     for (let attempt = 0; attempt < RETRY_DELAYS.length; attempt += 1) {
       const delay = RETRY_DELAYS[attempt] ?? 0;
       if (delay > 0) await this.sleep(delay);
       try {
-        const fn = this.client[method] as (...values: unknown[]) => Promise<unknown>;
-        return (await fn(...args)) as Awaited<ReturnType<PushCoordinatorOptions["client"][K]>>;
+        return await op();
       } catch (error) {
         lastError = error;
-        if (isAuthError(error) || isFourHundredError(error) || attempt === RETRY_DELAYS.length - 1) {
+        if (!isRetryable(error) || attempt === RETRY_DELAYS.length - 1) {
           throw error;
         }
       }
@@ -264,16 +266,21 @@ function emptyProgress(): PushProgress {
   };
 }
 
+/**
+ * 鉴权类判定，只服务暂停分类（run 的两处 pause 分流），不再参与重试决策
+ * （重试已改读错误生产者写死的 retryable 标记）。name 兜底覆盖跨模块实例
+ * 丢失 instanceof 的情形，原样保留。
+ */
 function isAuthError(error: unknown): boolean {
   return error instanceof BbdcAuthError || (error instanceof Error && error.name === "BbdcAuthError");
 }
 
-function isFourHundredError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  const status = (error as Error & { status?: unknown }).status;
-  const resultCode = (error as Error & { resultCode?: unknown }).resultCode;
-  return (typeof status === "number" && status >= 400 && status < 500) ||
-    (typeof resultCode === "number" && resultCode >= 400 && resultCode < 500);
+/** 重试判定：bbdc 错误读生产者定死的标记；外来错误（网络 TypeError 等）默认可重试。 */
+function isRetryable(error: unknown): boolean {
+  if (error instanceof BbdcError) return error.retryable;
+  if (!(error instanceof Error)) return true;
+  // 跨模块实例兜底：按生产者写入的标记鸭子判定（与旧 isFourHundredError 同姿态）。
+  return (error as Error & { retryable?: boolean }).retryable !== false;
 }
 
 function errorMessage(error: unknown): string {

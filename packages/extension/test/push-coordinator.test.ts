@@ -5,7 +5,7 @@
  * 所有外部依赖（client / repository / 时钟）都通过构造注入，避免假睡眠与真实 IndexedDB。
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { BbdcAuthError, BbdcHttpError } from "../src/lib/bbdc-client.js";
+import { BbdcApiError, BbdcAuthError, BbdcHttpError } from "../src/lib/bbdc-client.js";
 import { PushCoordinator, FOLLOW_UP_DELAY_MS } from "../src/lib/push-coordinator.js";
 
 interface FakeEntry {
@@ -553,6 +553,42 @@ describe("PushCoordinator HTTP 4xx 状态码分流", () => {
     expect(result.phase).toBe("paused");
     expect(result.failed).toBe(0);
     expect(calls).toEqual([]);
+    expect(repository.markPushed).not.toHaveBeenCalled();
+  });
+
+  it("BbdcApiError result_code 400（4xx 区间）不重试，计 failed 并继续下一词", async () => {
+    const client = makeClient({
+      addWord: vi.fn(async () => {
+        throw new BbdcApiError("addWord failed: result_code=400", 400);
+      }),
+    });
+    const repository = makeRepository([makeEntry("run"), makeEntry("garden")]);
+    const { sleep, calls } = makeSleep();
+    const coordinator = new PushCoordinator({ client, repository, sleep });
+
+    const result = await coordinator.start();
+
+    expect(client.addWord).toHaveBeenCalledTimes(2); // 每词 1 次，无重试
+    expect(calls).toEqual([400]); // 只有词间间隔
+    expect(result.failed).toBe(2);
+    expect(result.phase).toBe("completed");
+  });
+
+  it("BbdcApiError result_code 500（区间外）按 0/800/2000ms 重试 3 次，耗尽计 failed", async () => {
+    const client = makeClient({
+      addWord: vi.fn(async () => {
+        throw new BbdcApiError("addWord failed: result_code=500", 500);
+      }),
+    });
+    const repository = makeRepository([makeEntry("run")]);
+    const { sleep, calls } = makeSleep();
+    const coordinator = new PushCoordinator({ client, repository, sleep });
+
+    const result = await coordinator.start();
+
+    expect(client.addWord).toHaveBeenCalledTimes(3);
+    expect(calls).toEqual([800, 2000]);
+    expect(result.failed).toBe(1);
     expect(repository.markPushed).not.toHaveBeenCalled();
   });
 });
