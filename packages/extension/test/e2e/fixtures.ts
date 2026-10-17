@@ -379,39 +379,28 @@ let pagesBefore: Page[] = [];
 test.beforeEach(async ({ extContext, popupUrl }) => {
   pagesBefore = [...extContext.pages()];
 
-  // 跨用例驻留批清理（issue #54 Wave D 适配），置于 **beforeEach**：覆盖闸门
-  // 判定依据从 popup 影子记账（每用例重开 popup 即清零，感知不到残留）改为
-  // 查询 SW 真相后，前序用例驻留的 collect/import 批会拦下本用例的上传
-  //（弹覆盖确认条而非直接上传）。放 afterEach 不够：用例断言完成后，其
-  // 触发的 SW 异步链路（提取/导入后 pendingBatch.set）可能迟到落地，把
-  // 清理成果覆盖回去（probe 实测：afterEach 清理后批仍残留）。beforeEach
-  // 在本用例第一动作前的最后时刻清，吞掉两用例之间的一切迟到落地。
-  // 走临时 popup 页（chrome.runtime 仅扩展页可用）；DISCARD 不持通道、
-  // sendMessage 以端口关闭收场故吞掉；轮询 GET_BATCH_STATE 等清理落地
-  //（SW 冷启动慢唤醒时固定等待不够），双确认窗口挡迟到尾巴。
+  // 防御性清批（ADR-0003「关弹窗即清」后大幅缩水）：正常路径下前序用例的
+  // popup 页已被 afterEach 全部关闭，popup 生命周期端口断连即清批——跨用例
+  // 驻留已结构性不可能，本段只兜失败现场的迟到落地：用例中断后 afterEach
+  // 收页的瞬间，SW 异步链路（提取/导入）的 pendingBatch.set 可能落在断连
+  // 清批之后，SW 存活期内仍会拦下本用例的上传（弹覆盖确认条而非直接上传）。
+  // 开临时 popup 页（chrome.runtime 仅扩展页可用）发一次 DISCARD 并轮询
+  // 确认清空，有限次即止——落在清批之后的迟到落地本就防不住，双确认窗口
+  // 随跨会话驻留一起退役；DISCARD 不持通道、sendMessage 以端口关闭收场故
+  // 吞掉；关页时清理页自己的生命周期端口断连，再清一次。
   try {
     const cleanupPage = await extContext.newPage();
     try {
       await cleanupPage.goto(popupUrl);
       await cleanupPage.evaluate(async () => {
-        const discard = (): void => {
-          void chrome.runtime.sendMessage({ type: "DISCARD_COLLECTED" }).catch(() => undefined);
-        };
-        discard();
-        for (let i = 0; i < 30; i++) {
+        await chrome.runtime
+          .sendMessage({ type: "DISCARD_COLLECTED" })
+          .catch(() => undefined);
+        for (let i = 0; i < 10; i++) {
           const state = (await chrome.runtime
             .sendMessage({ type: "GET_BATCH_STATE" })
             .catch(() => null)) as { source?: string | null } | null;
-          if (state === null || state.source == null) {
-            // 双确认窗：再清一次并静默等待，迟到落地的驻留在此暴露后重清
-            discard();
-            await new Promise((resolve) => setTimeout(resolve, 300));
-            const second = (await chrome.runtime
-              .sendMessage({ type: "GET_BATCH_STATE" })
-              .catch(() => null)) as { source?: string | null } | null;
-            if (second === null || second.source == null) return;
-            continue;
-          }
+          if (state === null || state.source == null) return;
           await new Promise((resolve) => setTimeout(resolve, 100));
         }
       });

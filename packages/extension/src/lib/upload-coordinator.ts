@@ -16,7 +16,8 @@
  *   （或同步起链的 promise）；
  * - accept 路径不复位防重入（上传仍在进行），收尾（run 的 finally）一律
  *   收确认条 + 复位；dismiss / Esc / collect 打断走 dismissPending 复位；
- * - 覆盖闸门判定依据 SW 驻留真相（resolveGateSource，issue #54 Wave D）：
+ * - 覆盖闸门判定依据 SW 会话内驻留真相（resolveGateSource，issue #54
+ *   Wave D；ADR-0003 后批次不跨弹窗存活，闸门为单会话语义）：
  *   无驻留批放行；upload 驻留批静默替换（replacing）；collect/import 驻留
  *   批拦下弹内联确认条；查询失败防御性降级放行——任何异常路径都不会把
  *   状态机卡死在上传中。
@@ -57,8 +58,9 @@ export interface OverwriteAskDom {
 /** 上传管线与宿主反馈的注入面（popup 实现）。 */
 export interface UploadCoordinatorHost {
   /**
-   * 覆盖闸门的驻留真相查询（SW getBatchState；畸形 / 抛错已在 sw-channel
-   * 降级 null）。coordinator 派生判定：null 放行；"upload" replacing；
+   * 覆盖闸门的会话内驻留真相查询（SW getBatchState；畸形 / 抛错已在
+   * sw-channel 降级 null。ADR-0003 后批次不跨弹窗存活，闸门为单会话语义）。
+   * coordinator 派生判定：null 放行；"upload" replacing；
    * "collect" / "import" 拦下弹确认条。
    */
   resolveGateSource(): Promise<BatchSource | null>;

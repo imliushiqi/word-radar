@@ -39,6 +39,7 @@ import {
 import { createBbdcClient, type BbdcClient } from "./bbdc-client.js";
 import { chromeActionBadge } from "./action-badge.js";
 import { createPendingBatch, type BatchSource } from "./pending-batch.js";
+import { watchPopupLifecycle, type OnConnectRegistry } from "./popup-lifecycle.js";
 import { admitPushRound } from "./push-trigger.js";
 import { createPushRuntime } from "./push-runtime.js";
 import { createErrorLogger, type ErrorLogger } from "./error-log.js";
@@ -101,6 +102,13 @@ export interface BackgroundListenerDeps {
    * 不经此处。
    */
   getFilterSettings?: () => Promise<IntakeFilterSettings>;
+  /**
+   * popup 生命周期端口的 onConnect 注册表（ADR-0003「关弹窗即清」）：传入时
+   * 监听同名端口断连 → 清待确认批次（badge 由 onChange 联动撤销）。仅由
+   * SW 入口 background.ts 传 chrome.runtime.onConnect；单测不传（默认不
+   * 监听），断连清批链路经 fake port 单测钉死。
+   */
+  onConnect?: OnConnectRegistry;
 }
 
 /**
@@ -150,7 +158,8 @@ export function createBackgroundListener(deps: BackgroundListenerDeps) {
   const getFilterSettings = deps.getFilterSettings ?? getIntakeFilterSettings;
   /**
    * 待确认批次（issue #54 Wave D module 化）：只存活于 SW 内存（issue #22），
-   * SW 被杀即丢弃——永不持久化；单驻留（下一次采集/导入/上传覆盖旧批）；
+   * SW 被杀即丢弃——永不持久化；popup 生命周期端口断连即清（ADR-0003「关
+   * 弹窗即清」），批次绝不跨弹窗存活；单驻留（下一次采集/导入/上传覆盖旧批）；
    * peek 只读不消费，确认合并成功才 clear（失败保留重试）。驻留 / 清空的
    * badge 联动由 onChange 订阅统一驱动，生产分支不再手工 renderBadge。
    */
@@ -168,6 +177,13 @@ export function createBackgroundListener(deps: BackgroundListenerDeps) {
 
   // badge 联动单一挂点（issue #54 Wave D）：批次 set / clear 自动重算。
   pendingBatch.onChange(renderBadge);
+
+  // popup 生命周期端口（ADR-0003「关弹窗即清」）：断连即清批。SW 30s idle
+  // 被杀同样清空（内存驻留）——两条死亡路径语义一致（ADR-0003 Consequences）。
+  // badge "?" 的撤销复用 onChange → renderBadge 联动，无需手工重渲。
+  if (deps.onConnect) {
+    watchPopupLifecycle(deps.onConnect, () => pendingBatch.clear());
+  }
 
   /** 生产分支工作结果的统一形状：成功驻留批 + 预览，失败为类型化错误码（+可选细节）。 */
   type ResideOutcome =
@@ -299,7 +315,8 @@ export function createBackgroundListener(deps: BackgroundListenerDeps) {
       return false;
     }
     if (isGetBatchStateMessage(message)) {
-      // 覆盖闸门的真相查询（issue #54 Wave D）：popup 不再养影子记账
+      // 覆盖闸门的会话内真相查询（issue #54 Wave D；ADR-0003 后批次不跨
+      // 弹窗存活，本查询只在 popup 存活期内有意义——boot 恢复用途已退役）
       sendResponse({ source: pendingBatch.source() });
       return false;
     }

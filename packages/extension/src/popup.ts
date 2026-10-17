@@ -14,6 +14,8 @@
  * - active-tab.ts：popup → content（COLLECT_WORDS / 应答）+ 新标签页打开
  * - sw-channel.ts：popup → service worker（GET_COUNTS / CHECK_LOGIN /
  *   EXPORT_CSV / IMPORT_CSV / UPLOAD_FILE / CONFIRM_COLLECTED / DISCARD_COLLECTED）
+ * - popup-lifecycle.ts：popup → service worker 生命周期端口（ADR-0003「关弹窗
+ *   即清」，boot 建连、断连即 SW 清待确认批次）
  * - i18n.ts：chrome.i18n（applyStaticI18n 静态回填 + t/t1/t2/t3/t4 动态文案）
  * 本地文件操作收在 csv-file.ts（下载 / 文件选择 / 拖放文件批读取，可注入；
  * 上传为多选，issue #38：一次上传的全部文件整批 = 一次采集，html/xml 经
@@ -78,6 +80,7 @@ import {
   type UploadSummaryTexts,
 } from "./lib/upload-format.js";
 import { createUploadCoordinator } from "./lib/upload-coordinator.js";
+import { openPopupLifecyclePort } from "./lib/popup-lifecycle.js";
 import { consumeOpenReason, chromeOpenReasonSession } from "./lib/open-reason.js";
 import type { PushStatus } from "./lib/messages.js";
 import { applyStaticI18n, t, t1, t2, t3, t4 } from "./lib/i18n.js";
@@ -570,7 +573,8 @@ function renderBatchOutcome(
 // ── 上传编排状态机（issue #54）：三态生命周期收进 lib/upload-coordinator.ts ──
 // 五手势入口（画布点击 / Enter、拖放、粘贴文件 / 文本、选目录）统一
 // dispatch「已摘取的原料」；防重入同步前置（TOCTOU，50613bc）、覆盖闸门
-// （决议 A5 / Wave D 查 SW 驻留真相：无驻留批放行、upload 批静默替换、
+// （决议 A5 / Wave D 查 SW 会话内驻留真相——ADR-0003 后批次不跨弹窗存活，
+// 查询只在 popup 存活期内有意义：无驻留批放行、upload 批静默替换、
 // collect/import 批拦下弹内联确认条）、确认条 accept / dismiss / Esc 语义
 // 全部归 coordinator（单测钉死）；上传管线本体（白名单 / 双上限 / 读取 /
 // SW 合并）与反馈留在 popup。dragDepth 拖放高亮计数是纯视图状态，留在画布
@@ -1059,6 +1063,11 @@ function startPushStatusPolling(): void {
   };
   pushStatusTimer = window.setTimeout(tick, 0);
 }
+
+// popup 生命周期端口（ADR-0003「关弹窗即清」）：boot 建连一条零消息往来的
+// 长连接，断连即 SW 清待确认批次——不用 pagehide 发 DISCARD（ADR-0003 已
+// 否决：卸载期 sendMessage 投递不可靠），端口的生灭本身就是信号。
+openPopupLifecyclePort();
 
 // 打开即：拉一次计数 + 拉一次登录态 + 拉一次推送状态。不自动采集——对当前页
 // 的采集只由「采集当前页」按钮显式触发（issue #39 v1.1-T2），点图标只开弹窗。

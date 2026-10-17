@@ -17,7 +17,8 @@ export interface PendingBatchState {
  * 待确认批次（CONTEXT.md 领域词）的 SW 内存仓储——单例驻留语义。
  *
  * 领域不变量（issue #22，正式 module 化见 issue #54 Wave D）：
- * - 只存活于 service worker 内存：SW 被杀即丢弃，**永不持久化**；
+ * - 只存活于 service worker 内存：SW 被杀即丢弃，**永不持久化**；popup
+ *   生命周期端口断连即清（ADR-0003「关弹窗即清」）——批次绝不跨弹窗存活；
  * - 单驻留：新批 set 覆盖旧批（采集/导入/上传任一来源）；
  * - 确认消费语义：peek 只读不消费——合并成功才 clear，失败保留批次
  *   （用户重按「确认推送」即可重试，review St-1）；
@@ -29,7 +30,7 @@ export interface PendingBatch {
   set(entries: WordEntry[], source: BatchSource): void;
   /** 查看当前批次（无则 null）。不消费：确认合并成功才 clear，失败保留。 */
   peek(): PendingBatchState | null;
-  /** 清空（确认成功 / DISCARD 共用）。无驻留批时为幂等空操作。 */
+  /** 清空（确认成功 / DISCARD / popup 断连共用，ADR-0003）。无驻留批时为幂等空操作。 */
   clear(): void;
   /** 当前驻留批来源（无驻留 = null）——popup 覆盖闸门的真相查询。 */
   source(): BatchSource | null;

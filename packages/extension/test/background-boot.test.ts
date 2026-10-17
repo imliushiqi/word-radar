@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createBackgroundListener } from "../src/lib/background-listener.js";
 
 /**
  * background.ts 装配层测试（issue #40 复盘回归）。
@@ -33,6 +34,7 @@ interface FakeChrome {
   runtime: {
     onInstalled: { addListener: ReturnType<typeof vi.fn>; fire: () => void };
     onMessage: { addListener: ReturnType<typeof vi.fn> };
+    onConnect: { addListener: ReturnType<typeof vi.fn> };
   };
   contextMenus: {
     removeAll: ReturnType<typeof vi.fn>;
@@ -53,6 +55,7 @@ function installFakeChrome(): FakeChrome {
         fire: () => installedListeners.forEach((l) => l()),
       },
       onMessage: { addListener: vi.fn() },
+      onConnect: { addListener: vi.fn() },
     },
     contextMenus: {
       removeAll: vi.fn((callback: () => void) => callback()),
@@ -112,5 +115,14 @@ describe("background 装配：菜单注册时机（issue #40 回归）", () => {
 
     expect(fake.contextMenus.onClicked.addListener).toHaveBeenCalledTimes(1);
     expect(fake.runtime.onMessage.addListener).toHaveBeenCalledTimes(1);
+  });
+
+  it("popup 生命周期端口的 onConnect 注册表传入 listener 装配（ADR-0003 断连清批的接线点）", async () => {
+    const fake = installFakeChrome();
+    await importBackground();
+
+    expect(vi.mocked(createBackgroundListener)).toHaveBeenCalledWith(
+      expect.objectContaining({ onConnect: fake.runtime.onConnect }),
+    );
   });
 });

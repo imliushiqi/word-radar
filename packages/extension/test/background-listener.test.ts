@@ -18,6 +18,7 @@ import {
   WORDS_COLLECTED,
 } from "../src/lib/messages.js";
 import type { BackgroundRepository } from "../src/lib/background-listener.js";
+import { POPUP_LIFECYCLE_PORT } from "../src/lib/popup-lifecycle.js";
 import type { PushStatus } from "../src/lib/messages.js";
 import type { PushCoordinator } from "../src/lib/push-coordinator.js";
 import type { WordEntry } from "@word-radar/core";
@@ -1143,5 +1144,114 @@ describe("createBackgroundListener GET_BATCH_STATE（issue #54 Wave D）", () =>
     listener({ type: GET_BATCH_STATE }, {}, afterDiscard);
     expect(afterDiscard).toHaveBeenCalledWith({ source: null });
     expect(badge.set).toHaveBeenLastCalledWith(null);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// popup 生命周期端口（ADR-0003「关弹窗即清」）：popup boot 建连一条按名长
+// 连接，SW 断连即清待确认批次，badge 联动复用 onChange。fake port 手法同
+// background-boot.test 的 fake chrome：结构化最小面，不引 chrome 类型。
+// ---------------------------------------------------------------------------
+
+interface FakeLifecyclePort {
+  name: string;
+  onDisconnect: { addListener(listener: () => void): void };
+  disconnect(): void;
+}
+
+function fakeOnConnect(): {
+  addListener: (callback: (port: FakeLifecyclePort) => void) => void;
+  connect(name: string): FakeLifecyclePort;
+} {
+  const listeners: Array<(port: FakeLifecyclePort) => void> = [];
+  return {
+    addListener: (callback) => listeners.push(callback),
+    connect(name: string): FakeLifecyclePort {
+      const disconnectListeners: Array<() => void> = [];
+      const port: FakeLifecyclePort = {
+        name,
+        onDisconnect: { addListener: (l) => disconnectListeners.push(l) },
+        disconnect: () => disconnectListeners.forEach((l) => l()),
+      };
+      listeners.forEach((callback) => callback(port));
+      return port;
+    },
+  };
+}
+
+describe("createBackgroundListener popup 生命周期端口（ADR-0003：关弹窗即清）", () => {
+  const flush = async (): Promise<void> => {
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  };
+
+  async function listenerWithCollectBatch(overrides: {
+    actionBadge?: ReturnType<typeof fakeActionBadge>;
+  } = {}): Promise<{
+    listener: ReturnType<typeof createBackgroundListener>;
+    onConnect: ReturnType<typeof fakeOnConnect>;
+    badge: ReturnType<typeof fakeActionBadge>;
+  }> {
+    const badge = overrides.actionBadge ?? fakeActionBadge();
+    const onConnect = fakeOnConnect();
+    const listener = createBackgroundListener({
+      repository: fakeRepository(),
+      actionBadge: badge,
+      onConnect,
+    });
+    listener(
+      { type: WORDS_COLLECTED, entries: [{ lemma: "run", flags: 0 }], filteredCount: 0 },
+      {},
+      vi.fn(),
+    );
+    await flush();
+    return { listener, onConnect, badge };
+  }
+
+  it("popup 端口断连 → 清待确认批次：badge “?” 撤销（onChange 联动）、确认应答 no-pending-batch", async () => {
+    const { listener, onConnect, badge } = await listenerWithCollectBatch();
+    expect(badge.set).toHaveBeenLastCalledWith("?", "#888888");
+
+    // 弹窗关闭：端口断连即清批——不依赖 DISCARD 消息（ADR-0003：清批只认
+    // 端口断连这一条信号）
+    onConnect.connect(POPUP_LIFECYCLE_PORT).disconnect();
+    expect(badge.set).toHaveBeenLastCalledWith(null);
+
+    const sendResponse = vi.fn();
+    listener({ type: CONFIRM_COLLECTED }, {}, sendResponse);
+    expect(sendResponse).toHaveBeenCalledWith({ ok: false, error: "no-pending-batch" });
+  });
+
+  it("GET_BATCH_STATE 跟随断连清批：驻留时三来源，断连后回 null", async () => {
+    const { listener, onConnect } = await listenerWithCollectBatch();
+    const duringPending = vi.fn();
+    listener({ type: GET_BATCH_STATE }, {}, duringPending);
+    expect(duringPending).toHaveBeenCalledWith({ source: "collect" });
+
+    onConnect.connect(POPUP_LIFECYCLE_PORT).disconnect();
+    const afterDisconnect = vi.fn();
+    listener({ type: GET_BATCH_STATE }, {}, afterDisconnect);
+    expect(afterDisconnect).toHaveBeenCalledWith({ source: null });
+  });
+
+  it("按名过滤：其他名字的端口断连不清批", async () => {
+    const { listener, onConnect } = await listenerWithCollectBatch();
+
+    onConnect.connect("some-other-port").disconnect();
+    const sendResponse = vi.fn();
+    listener({ type: GET_BATCH_STATE }, {}, sendResponse);
+    expect(sendResponse).toHaveBeenCalledWith({ source: "collect" });
+  });
+
+  it("无驻留批时断连幂等：clear 不触发 onChange，badge 不重渲", () => {
+    const badge = fakeActionBadge();
+    const onConnect = fakeOnConnect();
+    createBackgroundListener({ repository: fakeRepository(), actionBadge: badge, onConnect });
+
+    onConnect.connect(POPUP_LIFECYCLE_PORT).disconnect();
+    expect(badge.set).not.toHaveBeenCalled();
+  });
+
+  it("未传 onConnect（单测默认）不监听端口：构造不炸，其余路径不受影响", () => {
+    expect(() => createBackgroundListener({ repository: fakeRepository() })).not.toThrow();
   });
 });

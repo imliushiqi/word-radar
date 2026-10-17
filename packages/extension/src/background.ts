@@ -53,7 +53,14 @@ void cleanupLegacyAutoPush();
 chrome.runtime.onMessage.addListener(
   // resumeOnStart（issue #26）：SW 冷启动时待推池非空且无轮在跑 → 自动起
   // 一轮推送（浏览器启动/扩展更新/事件唤醒 SW 都会执行本顶层模块）。
-  createBackgroundListener({ repository, bbdcClient, resumeOnStart: true }),
+  // onConnect（ADR-0003「关弹窗即清」）：popup 生命周期端口断连即清待确认
+  // 批次——SW 30s idle 被杀同样清空（内存驻留），两条死亡路径语义一致。
+  createBackgroundListener({
+    repository,
+    bbdcClient,
+    resumeOnStart: true,
+    onConnect: chrome.runtime.onConnect,
+  }),
 );
 
 export {};

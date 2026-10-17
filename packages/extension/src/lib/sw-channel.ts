@@ -94,7 +94,8 @@ export interface SwChannel {
   /** SW 推送轮快照；畸形应答 / 抛错 → null（popup 不渲染）。 */
   getPushStatus(): Promise<PushStatus | null>;
   /**
-   * 驻留批来源真相查询（issue #54 Wave D，覆盖闸门判定依据）：
+   * 驻留批来源真相查询（issue #54 Wave D，覆盖闸门判定依据；ADR-0003 后
+   * 批次不跨弹窗存活，查询只在 popup 存活期内有意义）：
    * - SW 报 {source:"collect"|"import"|"upload"|null} → 原样返回
    * - 畸形应答 / sendMessage 抛错（SW 未启动等）→ null（视同无驻留批，
    *   与影子失忆时代的行为一致）

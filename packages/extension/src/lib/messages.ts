@@ -44,7 +44,9 @@ export function isCounts(value: unknown): value is Counts {
  * - popup → background（issue #42 v1.1-T5）：`UPLOAD_TEXT`（画布粘贴的纯文本
  *   直进提取管线——无文件名/后缀概念、不过白名单，同过确认闸门）
  * - popup → background（issue #54 Wave D）：`GET_BATCH_STATE`（查询 SW 内存
- *   中驻留待确认批次的来源——覆盖闸门的真相查询，popup 不再养影子记忆）
+ *   中驻留待确认批次的来源——覆盖闸门的会话内真相查询，popup 不再养影子
+ *   记忆；ADR-0003 后批次不跨弹窗存活，boot 恢复用途已退役，本查询只在
+ *   popup 存活期内有意义）
  * - popup → background（架构审查 B2）：`TRIGGER_PUSH`（登录检查成功后显式
  *   触发一轮登录恢复推送；CHECK_LOGIN 自此是纯查询，副作用已拔除）
  *
@@ -292,9 +294,11 @@ export interface UploadTextMessage {
 
 /**
  * popup → background（issue #54 Wave D）：查询 SW 内存中驻留待确认批次的
- * 来源（无驻留批 = null）。这是 popup 覆盖闸门的真相查询——此前 popup 养
- * lastBatchSource 影子记账，重开弹窗即失忆，collect/import 驻留批被新上传
- * 静默替换（决议 A5 豁口）。应答：`BatchStateResponse`。
+ * 来源（无驻留批 = null）。这是 popup 覆盖闸门的会话内真相查询——此前
+ * popup 养 lastBatchSource 影子记账，重开弹窗即失忆，collect/import 驻留批
+ * 被新上传静默替换（决议 A5 豁口）。ADR-0003（关弹窗即清）后批次不跨弹窗
+ * 存活，本查询退为覆盖闸门的单会话判定依据，不再是跨会话恢复通道。
+ * 应答：`BatchStateResponse`。
  */
 export interface GetBatchStateMessage {
   type: typeof GET_BATCH_STATE;
