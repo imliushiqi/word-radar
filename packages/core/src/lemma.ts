@@ -1,5 +1,8 @@
 import nlp from "compromise";
 import { isEnglishWord } from "./predicate.js";
+// 命名辨析：这里的 LEXICON 是 lemma 还原的词典级守门（Norvig 词频 top-20000，
+// 构建期生成），与 extension 侧 word-repository 管理的用户「词库」（生词本，
+// IndexedDB）是两个概念、共用一名——CONTEXT.md 领域语言的「词库」指后者。
 import { LEXICON } from "./lexicon.js";
 
 /** 判断 token（保留原始大小写）是否为 compromise 识别的专名。 */

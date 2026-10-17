@@ -132,7 +132,9 @@ async function collectFiles(dirPath: string): Promise<string[]> {
       if (entry.isDirectory()) {
         await walk(fullPath);
       } else if (entry.isFile()) {
-        // 只处理 .md 和 .txt 文件
+        // 只处理 .md 和 .txt 文件。有意与扩展上传白名单（17 项纯文本后缀，
+        // extension messages.ts 的 UPLOAD_TEXT_SUFFIXES）不同口径：CLI 面向
+        // 本地笔记批处理，收窄到笔记格式；扩展面向浏览器下载目录的全类型投喂。
         const ext = extname(name).toLowerCase();
         if (ext === ".md" || ext === ".txt") {
           files.push(fullPath);
