@@ -4,7 +4,7 @@
 
 ### Issue tracker
 
-Issues are tracked in GitHub Issues (seven-steven/word-radar) via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+Issues are tracked in GitHub Issues (imliushiqi/word-radar) via the `gh` CLI. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 

@@ -46,8 +46,8 @@ WordRadar 编辑页 = **5 个 tab**（状态 / 文件包 / 商品详情 / 隐私
 | 小型宣传图块 440×280（可选）  | 手填                 | 本项目**不传**                                                                                                                      |
 | 顶部宣传图块 1400×560（可选） | 手填                 | 本项目**不传**                                                                                                                      |
 | 官方网址                      | 手填，可选           | 本项目**不填**（默认"无"）                                                                                                          |
-| 首页网址                      | 手填，≤2,048         | `https://github.com/seven-steven/word-radar`                                                                                        |
-| 支持信息页面网址              | 手填，≤2,048         | `https://github.com/seven-steven/word-radar/issues`                                                                                 |
+| 首页网址                      | 手填，≤2,048         | `https://github.com/imliushiqi/word-radar`                                                                                        |
+| 支持信息页面网址              | 手填，≤2,048         | `https://github.com/imliushiqi/word-radar/issues`                                                                                 |
 | 成人内容                      | 复选                 | **不勾**                                                                                                                            |
 
 ### 3. Privacy（隐私权 tab）
@@ -63,7 +63,7 @@ WordRadar 编辑页 = **5 个 tab**（状态 / 文件包 / 商品详情 / 隐私
 | 远程代码理由                 | 0/1,000    | 留空（仅选"是的"时填写）                                                                                     |
 | 数据使用（9 类勾选）         | 多选       | **勾**：身份验证信息、网站内容；**不勾**：个人身份信息 / 健康 / 财务 / 个人通讯 / 位置 / 网络记录 / 用户活动 |
 | Limited use 认证勾选（3 条） | 必勾 3 条  | 我不会出售或传输用户数据用于非批准用途；不会为无关目的使用或转移用户数据；不会用于确定信用度或贷款           |
-| 隐私权政策网址*              | 2,048 必填 | `https://github.com/seven-steven/word-radar/blob/v<version>/docs/stores/PRIVACY.md`                          |
+| 隐私权政策网址*              | 2,048 必填 | `https://github.com/imliushiqi/word-radar/blob/v<version>/docs/stores/PRIVACY.md`                          |
 
 ### 4. Distribution（分发 tab）
 

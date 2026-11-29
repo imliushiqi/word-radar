@@ -67,7 +67,7 @@ const FIXTURE_PATH = resolve(REPO_ROOT, "packages/core/test/fixtures/top-words-1
 
 const HEADERS = {
   "User-Agent":
-    "word-radar-build-blacklist/2.0 (repository: seven-steven/word-radar; build-time fetch, not runtime)",
+    "word-radar-build-blacklist/2.0 (repository: imliushiqi/word-radar; build-time fetch, not runtime)",
 };
 const ROOT_CATEGORIES = [
   "Category:English clippings",

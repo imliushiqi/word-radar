@@ -75,7 +75,7 @@ manifest 两条 Edge 硬要求自检：无 `update_url`；name/description 无 "
 ### 4.5 隐私政策 URL（收集任何个人信息时必填）
 
 ```text
-https://github.com/seven-steven/word-radar/blob/v<version>/docs/stores/PRIVACY.md
+https://github.com/imliushiqi/word-radar/blob/v<version>/docs/stores/PRIVACY.md
 ```
 
 （提交前点开确认可访问；v1.1.0 补交时用的是 tag 内旧路径，见对应手册。）

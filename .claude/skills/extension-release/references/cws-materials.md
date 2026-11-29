@@ -48,8 +48,8 @@ WordRadar 商品编辑入口由 **5 个 tab + 2 个左侧 sidebar 独立页** �
 | 字段                | 上限      | 必填/可选        | 本项目做法                                              |
 | ------------------- | --------- | ---------------- | ------------------------------------------------------- |
 | 官方网址             | —         | 可选              | Dashboard 默认 `无`（无自有网站，不填）                  |
-| 首页网址             | **2,048** | 可选              | `https://github.com/seven-steven/word-radar`            |
-| 支持信息页面网址     | **2,048** | 可选              | `https://github.com/seven-steven/word-radar/issues`     |
+| 首页网址             | **2,048** | 可选              | `https://github.com/imliushiqi/word-radar`            |
+| 支持信息页面网址     | **2,048** | 可选              | `https://github.com/imliushiqi/word-radar/issues`     |
 | 成人内容复选框       | —         | 必勾确认（不勾为默认） | **不勾**（非少儿不宜）                                  |
 
 ## 3. Privacy（隐私权 tab）
@@ -108,7 +108,7 @@ WordRadar 商品编辑入口由 **5 个 tab + 2 个左侧 sidebar 独立页** �
 
 | 字段              | 上限（实测） | 必填 | 文案层来源                                                                                                  |
 | ----------------- | ------------ | ---- | ----------------------------------------------------------------------------------------------------------- |
-| 隐私权政策网址     | **2,048**    | **必填**（标 `*`） | `https://github.com/seven-steven/word-radar/blob/v<version>/docs/stores/PRIVACY.md`（PRIVACY.md） |
+| 隐私权政策网址     | **2,048**    | **必填**（标 `*`） | `https://github.com/imliushiqi/word-radar/blob/v<version>/docs/stores/PRIVACY.md`（PRIVACY.md） |
 
 ## 4. Distribution（分发 tab）
 

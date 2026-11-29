@@ -72,7 +72,7 @@ Dashboard 强制三选全勾，否则不能提交：
 ## 7. 隐私权政策网址
 
 - **必填**（标 `*`），≤ 2,048 字符。
-- 来源：`https://github.com/seven-steven/word-radar/blob/v<version>/docs/stores/PRIVACY.md`。
+- 来源：`https://github.com/imliushiqi/word-radar/blob/v<version>/docs/stores/PRIVACY.md`。
 
 ## 8. 测试说明（独立页，URL `/testcredentials`）
 
